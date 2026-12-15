@@ -23,6 +23,7 @@ import (
 
 	"github.com/zaydi08/WikiPulse/internal/detect"
 	"github.com/zaydi08/WikiPulse/internal/kafka"
+	"github.com/zaydi08/WikiPulse/internal/metrics"
 	"github.com/zaydi08/WikiPulse/internal/recorder"
 	"github.com/zaydi08/WikiPulse/internal/wiki"
 )
@@ -36,6 +37,8 @@ type config struct {
 	trendingTop   int
 	file          string
 	alertsOut     string
+	metricsAddr   string
+	drain         bool
 	detect        detect.Config
 	conflict      detect.ConflictConfig
 }
@@ -84,6 +87,8 @@ func loadConfig() config {
 	flag.DurationVar(&cfg.conflict.EditWarWindow, "war-window", cd.EditWarWindow, "edit-war window")
 	flag.IntVar(&cfg.conflict.VandalMinReverts, "vandal-min-reverts", cd.VandalMinReverts, "vandalism-cleanup reverts to call a vandalism burst")
 	flag.DurationVar(&cfg.conflict.VandalWindow, "vandal-window", cd.VandalWindow, "vandalism-burst window")
+	flag.StringVar(&cfg.metricsAddr, "metrics", env("METRICS_ADDR", ""), "serve Prometheus metrics here, e.g. :9100 (empty = off)")
+	flag.BoolVar(&cfg.drain, "drain", false, "load tests: process everything in the topic, print throughput, exit")
 	flag.Parse()
 	cfg.brokers = kafka.Brokers(brokers)
 	cfg.wikis = map[string]bool{}
@@ -121,6 +126,7 @@ func (p *pipeline) handle(data []byte) []detect.Alert {
 		p.filtered++
 		return nil
 	}
+	rc.Meta.DT = clampFuture(rc.Meta.DT, time.Now())
 	var out []detect.Alert
 	if a, ok := p.det.Observe(detect.Edit{
 		EventID: rc.Meta.ID, Wiki: rc.Wiki, Title: rc.Title,
@@ -135,6 +141,16 @@ func (p *pipeline) handle(data []byte) []detect.Alert {
 		IsRevert: rv.IsRevert, RevertedUser: rv.RevertedUser, Vandalism: rv.Vandalism,
 	})...)
 	return out
+}
+
+// clampFuture pulls impossible timestamps back to now. Wikimedia sometimes stamps
+// an event minutes ahead. The detector's clock is the newest event time it has
+// seen, so one such edit would expire every article's window at once.
+func clampFuture(t, now time.Time) time.Time {
+	if t.After(now.Add(time.Minute)) {
+		return now
+	}
+	return t
 }
 
 // TrendingSnapshot is what the processor publishes every few seconds.
@@ -177,6 +193,10 @@ func runKafka(ctx context.Context, cfg config, logger *slog.Logger) error {
 	}
 	logger.Info("processor started", "brokers", cfg.brokers, "group", cfg.group, "wikis", keys(cfg.wikis), "warmup", cfg.warmup)
 
+	metrics.Serve(ctx, cfg.metricsAddr, logger)
+	lag := kafka.NewLagTracker("processor")
+	var drain kafka.DrainTimer
+
 	p := newPipeline(cfg)
 	publish := func(topic, key string, v any) {
 		b, _ := json.Marshal(v)
@@ -202,16 +222,17 @@ func runKafka(ctx context.Context, cfg config, logger *slog.Logger) error {
 				continue
 			}
 			p.conf.Sweep(p.det.Now())
+			metrics.ArticlesTracked.Set(float64(p.det.Tracked()))
 			snap := TrendingSnapshot{AsOf: p.det.Now(), GeneratedAt: time.Now().UTC(), Window: cfg.detect.Window.String(), Articles: p.det.Trending(cfg.trendingTop)}
 			publish(kafka.TopicTrending, "trending", snap)
 			continue
 		case <-statsTick.C:
-			lag := time.Since(p.det.Now()).Round(time.Second)
+			eventLag := time.Since(p.det.Now()).Round(time.Second)
 			logger.Info("throughput",
 				"records_per_sec", fmt.Sprintf("%.1f", float64(records-lastRecords)/30),
 				"articles_tracked", p.det.Tracked(), "spikes_opened", p.det.Stats.Alerts,
 				"edit_wars", p.conf.Stats.EditWars, "vandal_bursts", p.conf.Stats.VandalBursts,
-				"duplicates_skipped", p.det.Stats.Duplicates, "event_time_lag", lag)
+				"duplicates_skipped", p.det.Stats.Duplicates, "event_time_lag", eventLag)
 			lastRecords = records
 			continue
 		default:
@@ -235,9 +256,21 @@ func runKafka(ctx context.Context, cfg config, logger *slog.Logger) error {
 				// Only shout about incidents since we started, not warmup replays.
 				if a.Status == "opened" && a.At.After(start.Add(-cfg.detect.Window)) {
 					logAlert(logger, a)
+					metrics.Alerts.WithLabelValues(a.Kind).Inc()
+					metrics.DetectDelay.Observe(time.Since(a.At).Seconds())
 				}
 			}
 		})
+		n := fetches.NumRecords()
+		metrics.ConsumedRecords.WithLabelValues("processor").Add(float64(n))
+		lag.Observe(fetches)
+		if cfg.drain && drain.Done(n, lag.Total()) {
+			if err := cl.Flush(ctx); err != nil {
+				return err
+			}
+			drain.Report(logger, "processor")
+			return nil
+		}
 	}
 }
 

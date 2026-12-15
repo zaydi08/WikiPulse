@@ -22,6 +22,7 @@ import (
 
 	"github.com/zaydi08/WikiPulse/internal/checkpoint"
 	"github.com/zaydi08/WikiPulse/internal/kafka"
+	"github.com/zaydi08/WikiPulse/internal/metrics"
 	"github.com/zaydi08/WikiPulse/internal/recorder"
 	"github.com/zaydi08/WikiPulse/internal/sse"
 	"github.com/zaydi08/WikiPulse/internal/wiki"
@@ -45,6 +46,7 @@ type config struct {
 	statsEvery     time.Duration
 	brokers        []string
 	partitions     int
+	metricsAddr    string
 }
 
 func main() {
@@ -73,6 +75,7 @@ func loadConfig() config {
 	flag.DurationVar(&cfg.statsEvery, "stats-every", 10*time.Second, "how often to log throughput")
 	flag.StringVar(&brokers, "brokers", env("WIKIPULSE_BROKERS", ""), "Kafka/Redpanda brokers, e.g. localhost:19092 (empty = don't publish)")
 	flag.IntVar(&cfg.partitions, "partitions", 6, "partitions to create for new topics")
+	flag.StringVar(&cfg.metricsAddr, "metrics", env("METRICS_ADDR", ""), "serve Prometheus metrics here, e.g. :9100 (empty = off)")
 	flag.Parse()
 	cfg.brokers = kafka.Brokers(brokers)
 
@@ -159,6 +162,14 @@ func run(cfg config, logger *slog.Logger) error {
 		logger.Info("publishing to kafka", "brokers", cfg.brokers, "topic", kafka.TopicEdits)
 	}
 
+	metrics.Serve(ctx, cfg.metricsAddr, logger)
+	metrics.CounterFunc("wikipulse_ingest_connects_total", "Connections made to Wikimedia (they close ours every 15 min).",
+		func() float64 { return float64(client.Connects()) })
+	if acks != nil {
+		metrics.GaugeFunc("wikipulse_ingest_unacked_records", "Events sent to Kafka but not acked yet.",
+			func() float64 { return float64(acks.InFlight()) })
+	}
+
 	var st stats
 	go reportStats(ctx, logger, &st, client, cfg.statsEvery)
 	if cfg.checkpointPath != "" {
@@ -169,6 +180,7 @@ func run(cfg config, logger *slog.Logger) error {
 	start := time.Now()
 	err := client.Run(ctx, func(ev sse.Event) error {
 		st.events.Add(1)
+		metrics.IngestEvents.Inc()
 		if ev.Type != "message" {
 			logger.Warn("non-message event", "type", ev.Type, "data", ev.Data)
 			return nil
@@ -184,6 +196,7 @@ func run(cfg config, logger *slog.Logger) error {
 		rc, err := wiki.Parse([]byte(ev.Data))
 		if err != nil {
 			st.badJSON.Add(1)
+			metrics.IngestMalformed.Inc()
 			logger.Debug("skipping malformed event", "err", err)
 			return nil
 		}
@@ -191,6 +204,7 @@ func run(cfg config, logger *slog.Logger) error {
 			st.canaries.Add(1)
 			return nil
 		}
+		metrics.IngestDelay.Observe(time.Since(rc.Meta.DT).Seconds())
 		if producer != nil {
 			select {
 			case err := <-produceErr:
@@ -220,6 +234,7 @@ func run(cfg config, logger *slog.Logger) error {
 				}
 				acks.Ack(seq)
 				st.published.Add(1)
+				metrics.IngestPublished.Inc()
 			})
 		}
 		if !rc.IsArticleEdit() {

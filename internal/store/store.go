@@ -11,13 +11,16 @@ import (
 	"embed"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"io/fs"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/zaydi08/WikiPulse/internal/detect"
 	"github.com/zaydi08/WikiPulse/internal/wiki"
@@ -27,7 +30,11 @@ import (
 var migrations embed.FS
 
 // DB wraps a connection pool.
-type DB struct{ Pool *pgxpool.Pool }
+type DB struct {
+	Pool *pgxpool.Pool
+	// Writers is how many connections InsertEdits may use at once (0 or 1 = one).
+	Writers int
+}
 
 // Open connects and waits (up to ctx) for Postgres to accept connections.
 func Open(ctx context.Context, url string) (*DB, error) {
@@ -145,16 +152,65 @@ var editColumns = []string{"event_id", "event_time", "wiki", "title", "user_name
 	"is_unregistered", "edit_type", "rev_id", "rev_parent", "len_old", "len_new",
 	"is_revert", "reverted_user", "comment"}
 
-// InsertEdits bulk-loads rows and skips ones already stored. It uses COPY into a
-// temp table (the fastest way to get many rows into Postgres), then one
-// INSERT ... SELECT ... ON CONFLICT DO NOTHING. Returns rows actually inserted.
+// minShardRows: below this, one transaction is cheaper than several, so live
+// traffic (a few rows at a time) keeps using a single writer.
+const minShardRows = 500
+
+// InsertEdits bulk-loads rows and skips ones already stored, using up to
+// db.Writers connections at once. Returns rows actually inserted.
+//
+// Each shard is its own transaction, so on error some shards may already be
+// committed. That is safe here: the caller doesn't commit its Kafka offsets, the
+// batch is delivered again, and the rows already written are skipped.
 func (db *DB) InsertEdits(ctx context.Context, rows []EditRow) (int64, error) {
+	if len(rows) == 0 {
+		return 0, nil
+	}
+	shards := shardRows(rows, max(1, min(db.Writers, len(rows)/minShardRows)))
+	if len(shards) == 1 {
+		return db.insertShard(ctx, shards[0])
+	}
+	var total atomic.Int64
+	g, gctx := errgroup.WithContext(ctx)
+	for _, sh := range shards {
+		g.Go(func() error {
+			n, err := db.insertShard(gctx, sh)
+			total.Add(n)
+			return err
+		})
+	}
+	err := g.Wait()
+	return total.Load(), err
+}
+
+// shardRows splits rows by event ID. Copies of one event always share a shard:
+// two transactions inserting the same key wait on each other, and with several
+// shared keys in different orders that becomes a deadlock.
+func shardRows(rows []EditRow, n int) [][]EditRow {
+	if n <= 1 {
+		return [][]EditRow{rows}
+	}
+	out := make([][]EditRow, n)
+	for _, r := range rows {
+		h := fnv.New32a()
+		h.Write([]byte(r.EventID))
+		i := h.Sum32() % uint32(n)
+		out[i] = append(out[i], r)
+	}
+	return out
+}
+
+// insertShard uses COPY into a temp table (the fastest way to get many rows into
+// Postgres), then one INSERT ... SELECT ... ON CONFLICT DO NOTHING. The temp table
+// belongs to the connection and is emptied at commit, so it is created once per
+// connection instead of once per batch.
+func (db *DB) insertShard(ctx context.Context, rows []EditRow) (int64, error) {
 	if len(rows) == 0 {
 		return 0, nil
 	}
 	var inserted int64
 	err := pgx.BeginFunc(ctx, db.Pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `CREATE TEMP TABLE edits_in (LIKE edits INCLUDING DEFAULTS) ON COMMIT DROP`); err != nil {
+		if _, err := tx.Exec(ctx, `CREATE TEMP TABLE IF NOT EXISTS edits_in (LIKE edits INCLUDING DEFAULTS) ON COMMIT DELETE ROWS`); err != nil {
 			return err
 		}
 		_, err := tx.CopyFrom(ctx, pgx.Identifier{"edits_in"}, editColumns, pgx.CopyFromSlice(len(rows), func(i int) ([]any, error) {

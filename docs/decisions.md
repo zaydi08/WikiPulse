@@ -153,3 +153,16 @@ than 0.5 s.
 - **Pageviews as a second signal.** Edits measure what writers do; pageviews measure
   what readers do. Fetched on demand per article and cached for 6 h, because the
   daily numbers only change once a day.
+
+## Phase 5: monitoring and load testing
+
+- **Metrics on their own port (:9100), inside the Docker network only.** It also serves
+  Go's profiler, which should never be public. Grafana and Prometheus listen on 127.0.0.1.
+- **Consumer lag from fetch responses.** Kafka returns each partition's end offset with
+  every fetch, so measuring lag costs no extra requests.
+- **No article titles as labels.** Every distinct label value is a new time series;
+  millions of titles would overwhelm Prometheus.
+- **Delay is measured from the edit itself** (Wikimedia's timestamp), because that's what a
+  user feels. It includes Wikimedia's own delay.
+- **Benchmarks use their own topics, database and Redis db** on the running stack
+  (`KAFKA_TOPIC_PREFIX=bench.`), so they don't mix with live data.

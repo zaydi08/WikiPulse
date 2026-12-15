@@ -63,5 +63,8 @@ func (h *Hub) Clients() int {
 	return len(h.subs)
 }
 
+// Sent is how many messages were queued to clients.
+func (h *Hub) Sent() int64 { return h.sent.Load() }
+
 // Dropped is how many messages were skipped for slow clients.
 func (h *Hub) Dropped() int64 { return h.dropped.Load() }

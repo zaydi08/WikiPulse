@@ -5,6 +5,7 @@ package kafka
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -15,10 +16,14 @@ import (
 // Topics. Raw edits are keyed by "wiki:title" so every edit to one article lands
 // on the same partition, in order. That lets each processor instance own a set
 // of articles completely, with no shared state between instances.
-const (
-	TopicEdits      = "wiki.recentchange" // raw events from the ingester
-	TopicDetections = "wiki.detections"   // alerts, keyed by alert_id
-	TopicTrending   = "wiki.trending"     // periodic top-N snapshots
+//
+// KAFKA_TOPIC_PREFIX puts everything on separate topics, so load tests can share
+// the broker with the live stack without mixing data.
+var (
+	prefix          = os.Getenv("KAFKA_TOPIC_PREFIX")
+	TopicEdits      = prefix + "wiki.recentchange" // raw events from the ingester
+	TopicDetections = prefix + "wiki.detections"   // alerts, keyed by alert_id
+	TopicTrending   = prefix + "wiki.trending"     // periodic top-N snapshots
 )
 
 // Brokers splits a comma-separated broker list.

@@ -1,0 +1,19 @@
+# Shown at http://localhost:9090/alerts (no pager is connected).
+groups:
+  - name: wikipulse
+    rules:
+      - alert: ServiceDown
+        expr: up == 0
+        for: 1m
+        annotations:
+          summary: "{{ $labels.instance }} is not answering scrapes"
+      - alert: NoEventsFromWikimedia
+        expr: rate(wikipulse_ingest_events_total{service="ingester"}[2m]) == 0
+        for: 2m
+        annotations:
+          summary: "Connected, but Wikimedia has sent nothing for 2 minutes"
+      - alert: ConsumerFallingBehind
+        expr: sum by (service) (wikipulse_consumer_lag_records) > 5000
+        for: 2m
+        annotations:
+          summary: "{{ $labels.service }} is more than 5,000 records behind Kafka"

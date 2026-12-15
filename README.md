@@ -6,10 +6,11 @@ WikiPulse listens to every edit on every Wikimedia wiki as it happens and flags
 articles whose edit rate suddenly spikes (breaking events), edit wars, and
 vandalism bursts.
 
-> **Status: Phase 4 of 6.** Live ingestion into Kafka (Redpanda), a stream
+> **Status: Phase 5 of 6.** Live ingestion into Kafka (Redpanda), a stream
 > processor that detects spikes, edit wars and vandalism bursts, PostgreSQL
 > (TimescaleDB) storage, a Redis trending list, a REST + live-streaming API and
-> a live website all run with one command. Monitoring and load tests come next.
+> a live website all run with one command, with Prometheus + Grafana monitoring
+> and measured load tests. Evaluation, CI and Kubernetes come next.
 
 ## Quick start
 
@@ -35,6 +36,9 @@ Then open **http://localhost:8080**. That's the WikiPulse website:
 
 The API is documented at http://localhost:8080/api/docs (OpenAPI 3.1). The Redpanda
 console at http://localhost:8081 is a third-party admin tool for peeking at the raw Kafka topics.
+
+Grafana at **http://localhost:3000** (no login) shows throughput, Kafka backlog, how long an
+edit takes to reach the database, API latency and alerts, all live.
 
 Other useful targets (`make help` lists all):
 
@@ -137,6 +141,18 @@ Detection quality is not measured yet; Phase 6 does that properly with hand labe
   so there is one server and one port. The pulse is drawn on a `<canvas>` because
   hundreds of moving dots at 60 fps would be too many DOM nodes.
 
+### Monitoring and load tests (Phase 5)
+Measured on one laptop (Apple M5 Pro) that also ran the load generators. Methods, every run
+and caveats are in [docs/performance.md](docs/performance.md).
+
+| | Result |
+|---|---|
+| Database writer, before and after optimizing | ~73,000 → ~204,000 Kafka records/s (**2.8×**) |
+| Spike, edit-war and vandalism detection | ~220,000 records/s (live traffic is ~30–40/s) |
+| API, 50 concurrent users, warm cache | ~28,000–30,000 requests/s, p95 3.1–3.4 ms, 0 failures |
+| Edit happens → stored in Postgres, live | p50 ~0.3 s, p95 ~0.7 s (one 2-minute window) |
+| Live stream, 1,000 viewers | ~294,000 messages/s delivered, at least 99.97% complete |
+
 See [docs/decisions.md](docs/decisions.md) for verified facts about Wikimedia's
 stream and the reasoning behind each design choice.
 
@@ -148,6 +164,9 @@ cmd/processor/       Kafka → spike detection → alerts + trending (or -file o
 cmd/replay/          recording → Kafka at any speed
 cmd/store/           Kafka → Postgres + Redis (or -load a recording)
 cmd/api/             REST + SSE API, serves the website
+cmd/ssebench/        live-stream load tester
+internal/metrics/    Prometheus metrics + pprof
+deploy/              Prometheus and Grafana configuration
 internal/api/        handlers, SSE hub, rate limiter, pageviews, OpenAPI spec
 web/                 the website (React + TypeScript + Vite)
 internal/store/      Postgres access + embedded SQL migrations

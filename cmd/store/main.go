@@ -21,6 +21,8 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"slices"
+	"sync"
 	"syscall"
 	"time"
 
@@ -29,6 +31,7 @@ import (
 	"github.com/zaydi08/WikiPulse/internal/detect"
 	"github.com/zaydi08/WikiPulse/internal/kafka"
 	"github.com/zaydi08/WikiPulse/internal/live"
+	"github.com/zaydi08/WikiPulse/internal/metrics"
 	"github.com/zaydi08/WikiPulse/internal/recorder"
 	"github.com/zaydi08/WikiPulse/internal/store"
 	"github.com/zaydi08/WikiPulse/internal/wiki"
@@ -39,26 +42,31 @@ func main() {
 	pgURL := flag.String("pg", env("DATABASE_URL", "postgres://wikipulse:wikipulse@localhost:5432/wikipulse?sslmode=disable"), "Postgres URL")
 	redisAddr := flag.String("redis", env("REDIS_ADDR", "localhost:6379"), "Redis address")
 	group := flag.String("group", env("STORE_GROUP", "wikipulse-store"), "consumer group")
-	maxBatch := flag.Int("batch", 2000, "max records per poll/transaction")
+	maxBatch := flag.Int("batch", 10000, "max records per poll")
+	writers := flag.Int("writers", 4, "parallel decoders and Postgres writers for large batches")
 	load := flag.String("load", "", "bulk-load this recording into Postgres and exit")
+	metricsAddr := flag.String("metrics", env("METRICS_ADDR", ""), "serve Prometheus metrics here, e.g. :9100 (empty = off)")
+	drain := flag.Bool("drain", false, "load tests: store everything in the topics, print throughput, exit")
 	flag.Parse()
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if err := run(ctx, logger, *brokers, *pgURL, *redisAddr, *group, *maxBatch, *load); err != nil && !errors.Is(err, context.Canceled) {
+	metrics.Serve(ctx, *metricsAddr, logger)
+	if err := run(ctx, logger, *brokers, *pgURL, *redisAddr, *group, *maxBatch, *writers, *load, *drain); err != nil && !errors.Is(err, context.Canceled) {
 		logger.Error("store stopped", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(ctx context.Context, logger *slog.Logger, brokers, pgURL, redisAddr, group string, maxBatch int, load string) error {
+func run(ctx context.Context, logger *slog.Logger, brokers, pgURL, redisAddr, group string, maxBatch, writers int, load string, drain bool) error {
 	db, err := store.Open(ctx, pgURL)
 	if err != nil {
 		return err
 	}
 	defer db.Close()
+	db.Writers = writers
 	applied, err := db.Migrate(ctx)
 	if err != nil {
 		return err
@@ -96,6 +104,8 @@ func run(ctx context.Context, logger *slog.Logger, brokers, pgURL, redisAddr, gr
 	logger.Info("store consuming", "group", group)
 
 	var totalEdits, totalInserted, totalDetections int64
+	lag := kafka.NewLagTracker("store")
+	var timer kafka.DrainTimer
 	statsTick := time.NewTicker(30 * time.Second)
 	defer statsTick.Stop()
 	for {
@@ -104,26 +114,29 @@ func run(ctx context.Context, logger *slog.Logger, brokers, pgURL, redisAddr, gr
 			logger.Info("stored", "edits_seen", totalEdits, "edits_inserted", totalInserted, "detections_upserted", totalDetections)
 		default:
 		}
-		fetches := cl.PollRecords(ctx, maxBatch)
+		pollCtx, cancel := ctx, context.CancelFunc(func() {})
+		if drain { // wake up even when the topics are empty, to notice we're done
+			pollCtx, cancel = context.WithTimeout(ctx, 500*time.Millisecond)
+		}
+		fetches := cl.PollRecords(pollCtx, maxBatch)
+		cancel()
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		fetches.EachError(func(t string, p int32, err error) { logger.Warn("fetch error", "topic", t, "partition", p, "err", err) })
+		fetches.EachError(func(t string, p int32, err error) {
+			if !errors.Is(err, context.DeadlineExceeded) {
+				logger.Warn("fetch error", "topic", t, "partition", p, "err", err)
+			}
+		})
 
-		var rows []store.EditRow
+		var edits [][]byte
 		var alerts []detect.Alert
 		var latestTrend []byte
 		fetches.EachRecord(func(r *kgo.Record) {
 			switch r.Topic {
 			case kafka.TopicEdits:
 				totalEdits++
-				rc, err := wiki.Parse(r.Value)
-				if err != nil {
-					return
-				}
-				if row, ok := store.EditRowFrom(rc); ok {
-					rows = append(rows, row)
-				}
+				edits = append(edits, r.Value)
 			case kafka.TopicDetections:
 				var a detect.Alert
 				if json.Unmarshal(r.Value, &a) == nil && a.AlertID != "" {
@@ -134,12 +147,16 @@ func run(ctx context.Context, logger *slog.Logger, brokers, pgURL, redisAddr, gr
 			}
 		})
 
+		rows := decodeEdits(edits, writers)
+
+		writeStart := time.Now()
 		err := func() error {
 			n, err := db.InsertEdits(ctx, rows)
 			if err != nil {
 				return fmt.Errorf("insert edits: %w", err)
 			}
 			totalInserted += n
+			metrics.RowsInserted.Add(float64(n))
 			for _, a := range alerts {
 				if err := db.UpsertDetection(ctx, a); err != nil {
 					return fmt.Errorf("upsert detection: %w", err)
@@ -156,6 +173,7 @@ func run(ctx context.Context, logger *slog.Logger, brokers, pgURL, redisAddr, gr
 			}
 			return nil
 		}()
+		writeTook := time.Since(writeStart)
 		if err != nil {
 			// Don't commit: stop, restart (compose restarts us), and re-process the batch.
 			cl.AllowRebalance()
@@ -165,7 +183,47 @@ func run(ctx context.Context, logger *slog.Logger, brokers, pgURL, redisAddr, gr
 			logger.Warn("commit offsets", "err", err) // safe: re-delivery is idempotent
 		}
 		cl.AllowRebalance()
+
+		n := fetches.NumRecords()
+		metrics.ConsumedRecords.WithLabelValues("store").Add(float64(n))
+		if len(rows) > 0 {
+			metrics.BatchRows.Observe(float64(len(rows)))
+			metrics.WriteSeconds.Observe(writeTook.Seconds())
+			now := time.Now()
+			for i := range rows {
+				metrics.StoreDelay.Observe(now.Sub(rows[i].EventTime).Seconds())
+			}
+		}
+		lag.Observe(fetches)
+		if drain && timer.Done(n, lag.Total()) {
+			timer.Report(logger, "store")
+			return nil
+		}
 	}
+}
+
+// decodeEdits parses raw events into rows on up to `workers` goroutines. Each one
+// handles a contiguous slice, so the result keeps Kafka's order.
+func decodeEdits(raw [][]byte, workers int) []store.EditRow {
+	const minPerWorker = 500 // live batches are tiny: don't spawn goroutines for them
+	workers = max(1, min(workers, len(raw)/minPerWorker))
+	parts := make([][]store.EditRow, workers)
+	var wg sync.WaitGroup
+	for w := range workers {
+		wg.Go(func() {
+			for _, b := range raw[w*len(raw)/workers : (w+1)*len(raw)/workers] {
+				rc, err := wiki.Parse(b)
+				if err != nil {
+					continue
+				}
+				if row, ok := store.EditRowFrom(rc); ok {
+					parts[w] = append(parts[w], row)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	return slices.Concat(parts...)
 }
 
 func loadFile(ctx context.Context, logger *slog.Logger, db *store.DB, path string, batch int) error {

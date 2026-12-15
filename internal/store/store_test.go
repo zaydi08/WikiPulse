@@ -134,3 +134,38 @@ func TestUpsertDetectionIsIdempotent(t *testing.T) {
 		t.Errorf("row = updates %d peak %d z %v last %v; want 1, 9, 8, %v", updates, peak, z, last, upd.At)
 	}
 }
+
+// Copies of one event must share a shard, and no row may be lost in the split.
+func TestShardRowsKeepsDuplicatesTogether(t *testing.T) {
+	rows := sampleRows(t, 1000)
+	rows = append(rows, rows...)
+	home, total := map[string]int{}, 0
+	for i, sh := range shardRows(rows, 4) {
+		total += len(sh)
+		for _, r := range sh {
+			if prev, ok := home[r.EventID]; ok && prev != i {
+				t.Fatalf("event %s is in shards %d and %d", r.EventID, prev, i)
+			}
+			home[r.EventID] = i
+		}
+	}
+	if total != len(rows) {
+		t.Fatalf("shards hold %d rows, want %d", total, len(rows))
+	}
+}
+
+func TestParallelInsertIsIdempotent(t *testing.T) {
+	db := testDB(t)
+	db.Writers = 4
+	ctx := context.Background()
+	base := sampleRows(t, 3000)
+	rows := append(append([]EditRow{}, base...), base...) // every event twice in one batch
+	if len(rows)/minShardRows < 2 {
+		t.Fatalf("only %d rows: this would not use several writers", len(rows))
+	}
+	for run, want := range []int64{int64(len(base)), 0} {
+		if n, err := db.InsertEdits(ctx, rows); err != nil || n != want {
+			t.Fatalf("run %d inserted %d (err %v), want %d", run, n, err, want)
+		}
+	}
+}

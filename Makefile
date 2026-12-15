@@ -3,7 +3,7 @@ SHELL := /bin/bash
 -include .env
 export
 
-.PHONY: help up down logs ps psql test-integration explain build run record replay process-file test cover lint fmt clean web web-dev
+.PHONY: help up down logs ps psql test-integration explain build run record replay process-file test cover lint fmt clean web web-dev bench bench-api bench-stream
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*?## "}{printf "  \033[36m%-10s\033[0m %s\n",$$1,$$2}'
@@ -11,6 +11,7 @@ help: ## Show this help
 up: ## Start the whole stack in Docker
 	docker compose up -d --build
 	@echo "WikiPulse:  http://localhost:8080   (API docs: /api/docs, Kafka console: http://localhost:8081)"
+	@echo "Monitoring: http://localhost:3000   (Grafana, no login; Prometheus: http://localhost:9090)"
 
 down: ## Stop the stack (keeps data volumes)
 	docker compose down
@@ -55,6 +56,15 @@ test: ## Run unit tests with the race detector
 test-integration: ## Tests incl. real Postgres + Redis (needs `make up`)
 	WIKIPULSE_TEST_PG='postgres://wikipulse:wikipulse@localhost:5432/postgres?sslmode=disable' \
 	WIKIPULSE_TEST_REDIS=localhost:6379 go test -race -count=1 ./...
+
+bench: ## Pipeline load test: make bench FILE=data/recording.jsonl.gz COPIES=5 (needs make up)
+	scripts/bench_pipeline.sh $${FILE:-testdata/recentchange_sample.jsonl.gz} $${COPIES:-50}
+
+bench-api: ## HTTP load test with k6: make bench-api VUS=50 (needs make up)
+	scripts/bench_api.sh $${VUS:-50} 30s
+
+bench-stream: ## Live-stream fan-out test: make bench-stream CLIENTS=1000 FILE=... (needs make up)
+	scripts/bench_stream.sh $${CLIENTS:-1000} $${SPEED:-20} $${FILE:-data/recording.jsonl.gz}
 
 cover: ## Test coverage per package
 	go test -cover ./...

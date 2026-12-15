@@ -13,6 +13,8 @@ package live
 import (
 	"context"
 	"encoding/json"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -30,8 +32,11 @@ type Snapshot struct {
 
 type Store struct{ R *redis.Client }
 
+// New connects to "host:port" or "host:port/db" (load tests use their own db).
 func New(addr string) *Store {
-	return &Store{R: redis.NewClient(&redis.Options{Addr: addr})}
+	host, dbPart, _ := strings.Cut(addr, "/")
+	db, _ := strconv.Atoi(dbPart) // empty or invalid = 0, Redis's default
+	return &Store{R: redis.NewClient(&redis.Options{Addr: host, DB: db})}
 }
 
 func TrendingKey(wiki string) string { return "trending:" + wiki }

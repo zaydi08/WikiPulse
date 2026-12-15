@@ -19,6 +19,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/zaydi08/WikiPulse/internal/live"
+	"github.com/zaydi08/WikiPulse/internal/metrics"
 	"github.com/zaydi08/WikiPulse/internal/store"
 )
 
@@ -50,10 +51,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/docs", docsPage)
 
 	api := http.NewServeMux()
-	api.HandleFunc("GET /api/v1/trending", s.trending)
-	api.HandleFunc("GET /api/v1/detections", s.detections)
-	api.HandleFunc("GET /api/v1/article", s.article)
-	api.HandleFunc("GET /api/v1/stats", s.stats)
+	api.HandleFunc("GET /api/v1/trending", timed("trending", s.trending))
+	api.HandleFunc("GET /api/v1/detections", timed("detections", s.detections))
+	api.HandleFunc("GET /api/v1/article", timed("article", s.article))
+	api.HandleFunc("GET /api/v1/stats", timed("stats", s.stats))
 	api.HandleFunc("GET /api/v1/stream", s.stream)
 	mux.Handle("/api/v1/", s.rateLimit(api))
 
@@ -256,6 +257,7 @@ func (s *Server) rateLimit(next http.Handler) http.Handler {
 		w.Header().Set("X-RateLimit-Limit", strconv.Itoa(int(s.Limiter.Capacity)))
 		w.Header().Set("X-RateLimit-Remaining", strconv.Itoa(d.Remaining))
 		if !d.Allowed {
+			metrics.RateLimited.Inc()
 			w.Header().Set("Retry-After", strconv.Itoa(int(d.RetryAfter.Seconds())+1))
 			writeError(w, http.StatusTooManyRequests, "rate limit exceeded")
 			return
@@ -275,6 +277,17 @@ func (s *Server) clientIP(r *http.Request) string {
 		return r.RemoteAddr
 	}
 	return host
+}
+
+// timed records a route's latency. The label is a fixed route name, never the raw
+// URL: one time series per article title would overwhelm Prometheus.
+func timed(route string, h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w, status: 200}
+		h(rec, r)
+		metrics.HTTPSeconds.WithLabelValues(route, strconv.Itoa(rec.status)).Observe(time.Since(start).Seconds())
+	}
 }
 
 type statusRecorder struct {

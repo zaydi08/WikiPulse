@@ -18,6 +18,7 @@ import (
 	"github.com/zaydi08/WikiPulse/internal/api"
 	"github.com/zaydi08/WikiPulse/internal/kafka"
 	"github.com/zaydi08/WikiPulse/internal/live"
+	"github.com/zaydi08/WikiPulse/internal/metrics"
 	"github.com/zaydi08/WikiPulse/internal/store"
 )
 
@@ -31,6 +32,7 @@ func main() {
 	contact := flag.String("contact", env("WIKIPULSE_CONTACT", "https://github.com/zaydi08/WikiPulse"), "contact for the User-Agent")
 	burst := flag.Float64("rate-burst", 60, "rate limit: burst size per client")
 	rate := flag.Float64("rate-per-sec", 10, "rate limit: refill per second")
+	metricsAddr := flag.String("metrics", env("METRICS_ADDR", ""), "serve Prometheus metrics here, e.g. :9100 (empty = off)")
 	flag.Parse()
 
 	var level slog.Level
@@ -60,6 +62,10 @@ func main() {
 	}
 
 	hub := api.NewHub(256)
+	metrics.Serve(ctx, *metricsAddr, logger)
+	metrics.GaugeFunc("wikipulse_sse_clients", "Browsers connected to the live stream.", func() float64 { return float64(hub.Clients()) })
+	metrics.CounterFunc("wikipulse_sse_sent_total", "Live messages queued to browsers.", func() float64 { return float64(hub.Sent()) })
+	metrics.CounterFunc("wikipulse_sse_dropped_total", "Live messages skipped because a browser was too slow.", func() float64 { return float64(hub.Dropped()) })
 	wikiSet := map[string]bool{}
 	for _, w := range strings.Split(*wikis, ",") {
 		if w = strings.TrimSpace(w); w != "" {
