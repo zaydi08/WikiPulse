@@ -1,0 +1,70 @@
+# `make up` (or `docker compose up -d --build`) starts the whole stack.
+name: wikipulse
+
+services:
+  redpanda:
+    # Kafka-compatible broker in one small C++ binary: no ZooKeeper/JVM, fast to start.
+    image: docker.redpanda.com/redpandadata/redpanda:v26.1.2
+    command:
+      - redpanda start
+      - --mode dev-container          # dev defaults: relaxed fsync, low memory
+      - --smp 1
+      - --memory 1G
+      - --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092
+      # Containers reach it as redpanda:9092; your Mac reaches it as localhost:19092.
+      - --advertise-kafka-addr internal://redpanda:9092,external://localhost:19092
+      - --rpc-addr redpanda:33145
+      - --advertise-rpc-addr redpanda:33145
+    ports:
+      - "19092:19092"
+    volumes:
+      - redpanda-data:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy:.+true' || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  console:
+    # Web UI to browse topics and messages: http://localhost:8081
+    image: docker.redpanda.com/redpandadata/console:v3.7.3
+    environment:
+      KAFKA_BROKERS: redpanda:9092
+    ports:
+      - "8081:8080"
+    depends_on:
+      redpanda:
+        condition: service_healthy
+
+  ingester:
+    build: .
+    entrypoint: ["/usr/local/bin/ingester"]
+    command: ["-quiet", "-stats-every", "30s"]
+    environment:
+      WIKIPULSE_BROKERS: redpanda:9092
+      WIKIPULSE_CONTACT: ${WIKIPULSE_CONTACT:-https://github.com/zaydi08/WikiPulse}
+      WIKIPULSE_CHECKPOINT: /data/ingester.checkpoint
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    volumes:
+      - ingester-data:/data   # checkpoint survives restarts
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    restart: unless-stopped
+
+  processor:
+    build: .
+    entrypoint: ["/usr/local/bin/processor"]
+    environment:
+      WIKIPULSE_BROKERS: redpanda:9092
+      PROCESSOR_WIKIS: ${PROCESSOR_WIKIS:-enwiki}
+      PROCESSOR_WARMUP: ${PROCESSOR_WARMUP:-30m}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  redpanda-data:
+  ingester-data:

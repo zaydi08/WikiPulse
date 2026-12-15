@@ -18,7 +18,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/twmb/franz-go/pkg/kgo"
+
 	"github.com/zaydi08/WikiPulse/internal/checkpoint"
+	"github.com/zaydi08/WikiPulse/internal/kafka"
 	"github.com/zaydi08/WikiPulse/internal/recorder"
 	"github.com/zaydi08/WikiPulse/internal/sse"
 	"github.com/zaydi08/WikiPulse/internal/wiki"
@@ -40,6 +43,8 @@ type config struct {
 	quiet          bool
 	idleTimeout    time.Duration
 	statsEvery     time.Duration
+	brokers        []string
+	partitions     int
 }
 
 func main() {
@@ -55,7 +60,7 @@ func main() {
 
 func loadConfig() config {
 	var cfg config
-	var wikis string
+	var wikis, brokers string
 	flag.StringVar(&cfg.streamURL, "url", env("WIKIPULSE_STREAM_URL", "https://stream.wikimedia.org/v2/stream/recentchange"), "EventStreams URL")
 	flag.StringVar(&cfg.contact, "contact", env("WIKIPULSE_CONTACT", "https://github.com/zaydi08/WikiPulse"), "contact URL or email for the User-Agent (Wikimedia policy)")
 	flag.StringVar(&wikis, "wikis", env("WIKIPULSE_WIKIS", "enwiki"), "comma-separated wikis to print, e.g. enwiki,dewiki (empty = all)")
@@ -66,7 +71,10 @@ func loadConfig() config {
 	flag.BoolVar(&cfg.quiet, "quiet", false, "don't print individual edits")
 	flag.DurationVar(&cfg.idleTimeout, "idle-timeout", 30*time.Second, "reconnect if the stream is silent this long")
 	flag.DurationVar(&cfg.statsEvery, "stats-every", 10*time.Second, "how often to log throughput")
+	flag.StringVar(&brokers, "brokers", env("WIKIPULSE_BROKERS", ""), "Kafka/Redpanda brokers, e.g. localhost:19092 (empty = don't publish)")
+	flag.IntVar(&cfg.partitions, "partitions", 6, "partitions to create for new topics")
 	flag.Parse()
+	cfg.brokers = kafka.Brokers(brokers)
 
 	cfg.wikis = map[string]bool{}
 	for _, w := range strings.Split(wikis, ",") {
@@ -84,7 +92,7 @@ func userAgent(contact string) string {
 }
 
 type stats struct {
-	events, articleEdits, canaries, badJSON, recorded atomic.Int64
+	events, articleEdits, canaries, badJSON, recorded, published atomic.Int64
 }
 
 func run(cfg config, logger *slog.Logger) error {
@@ -125,10 +133,36 @@ func run(cfg config, logger *slog.Logger) error {
 		logger.Info("recording raw stream", "path", cfg.recordPath, "max_events", cfg.recordMax)
 	}
 
+	// Where is it safe to resume from? Without Kafka: the last event we saw.
+	// With Kafka: the last event Kafka has durably acked, with all before it.
+	position := client.LastEventID
+	var (
+		producer   *kgo.Client
+		acks       *kafka.AckTracker
+		produceErr = make(chan error, 1)
+	)
+	if len(cfg.brokers) > 0 {
+		var err error
+		producer, err = kgo.NewClient(append(kafka.ProducerOpts(), kgo.SeedBrokers(cfg.brokers...))...)
+		if err != nil {
+			return fmt.Errorf("kafka client: %w", err)
+		}
+		defer producer.Close()
+		if err := kafka.WaitReady(ctx, producer); err != nil {
+			return err
+		}
+		if err := kafka.EnsureTopics(ctx, producer, int32(cfg.partitions)); err != nil {
+			return err
+		}
+		acks = kafka.NewAckTracker()
+		position = acks.SafeID
+		logger.Info("publishing to kafka", "brokers", cfg.brokers, "topic", kafka.TopicEdits)
+	}
+
 	var st stats
 	go reportStats(ctx, logger, &st, client, cfg.statsEvery)
 	if cfg.checkpointPath != "" {
-		go saveCheckpoints(ctx, logger, cfg.checkpointPath, client)
+		go saveCheckpoints(ctx, logger, cfg.checkpointPath, position)
 	}
 
 	logger.Info("starting ingester", "user_agent", client.UserAgent, "print_wikis", keys(cfg.wikis))
@@ -157,6 +191,37 @@ func run(cfg config, logger *slog.Logger) error {
 			st.canaries.Add(1)
 			return nil
 		}
+		if producer != nil {
+			select {
+			case err := <-produceErr:
+				return fmt.Errorf("kafka produce failed: %w", err)
+			default:
+			}
+			seq := acks.Track(ev.ID)
+			// WithoutCancel: on Ctrl+C, records already handed over still get delivered by Flush.
+			producer.Produce(context.WithoutCancel(ctx), &kgo.Record{
+				Topic: kafka.TopicEdits,
+				Key:   []byte(rc.Wiki + ":" + rc.Title),
+				Value: []byte(ev.Data),
+				// No Timestamp: franz-go measures its delivery timeout from the record
+				// timestamp, so an old event time would make the record expire at once.
+				// The event time is inside the JSON (meta.dt) anyway.
+				Headers: []kgo.RecordHeader{{Key: "sse-id", Value: []byte(ev.ID)}},
+			}, func(_ *kgo.Record, err error) {
+				if err != nil {
+					// franz-go already retried; stop so the checkpoint never skips this event.
+					if ctx.Err() == nil {
+						select {
+						case produceErr <- err:
+						default:
+						}
+					}
+					return
+				}
+				acks.Ack(seq)
+				st.published.Add(1)
+			})
+		}
 		if !rc.IsArticleEdit() {
 			return nil
 		}
@@ -167,8 +232,16 @@ func run(cfg config, logger *slog.Logger) error {
 		return nil
 	})
 
+	if producer != nil {
+		// Give in-flight records a chance to land so the final checkpoint is as fresh as possible.
+		fctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		if ferr := producer.Flush(fctx); ferr != nil {
+			logger.Warn("flush kafka", "err", ferr, "in_flight", acks.InFlight())
+		}
+		cancel()
+	}
 	if cfg.checkpointPath != "" {
-		if serr := checkpoint.Save(cfg.checkpointPath, client.LastEventID()); serr != nil {
+		if serr := checkpoint.Save(cfg.checkpointPath, position()); serr != nil {
 			logger.Error("save checkpoint", "err", serr)
 		}
 	}
@@ -184,6 +257,7 @@ func run(cfg config, logger *slog.Logger) error {
 		"events", st.events.Load(),
 		"article_edits", st.articleEdits.Load(),
 		"canaries_dropped", st.canaries.Load(),
+		"published", st.published.Load(),
 		"malformed", st.badJSON.Load(),
 		"connections", client.Connects(),
 		"avg_events_per_sec", fmt.Sprintf("%.1f", float64(st.events.Load())/elapsed.Seconds()))
@@ -220,13 +294,13 @@ func reportStats(ctx context.Context, logger *slog.Logger, st *stats, c *sse.Cli
 			logger.Info("throughput",
 				"events_per_sec", fmt.Sprintf("%.1f", float64(ev-lastEvents)/every.Seconds()),
 				"article_edits_per_sec", fmt.Sprintf("%.1f", float64(ar-lastArticles)/every.Seconds()),
-				"total_events", ev, "recorded", st.recorded.Load(), "connections", c.Connects())
+				"total_events", ev, "published", st.published.Load(), "recorded", st.recorded.Load(), "connections", c.Connects())
 			lastEvents, lastArticles = ev, ar
 		}
 	}
 }
 
-func saveCheckpoints(ctx context.Context, logger *slog.Logger, path string, c *sse.Client) {
+func saveCheckpoints(ctx context.Context, logger *slog.Logger, path string, position func() string) {
 	t := time.NewTicker(5 * time.Second)
 	defer t.Stop()
 	for {
@@ -234,7 +308,7 @@ func saveCheckpoints(ctx context.Context, logger *slog.Logger, path string, c *s
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			if err := checkpoint.Save(path, c.LastEventID()); err != nil {
+			if err := checkpoint.Save(path, position()); err != nil {
 				logger.Warn("save checkpoint", "err", err)
 			}
 		}

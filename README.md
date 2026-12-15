@@ -6,58 +6,103 @@ WikiPulse listens to every edit on every Wikimedia wiki as it happens and flags
 articles whose edit rate suddenly spikes (breaking events), edit wars, and
 vandalism bursts.
 
-> **Status: Phase 1 of 6.** The Go ingester connects to the live stream, survives
-> disconnects without losing events, prints edits, and records the stream to a
-> file for tests. Kafka, detection, storage, API and dashboard come next.
+> **Status: Phase 2 of 6.** Live ingestion into Kafka (Redpanda), a stream
+> processor with per-article spike detection, and a live trending list all run
+> with one command. Storage, API and the dashboard come next.
 
 ## Quick start
 
-Needs Go 1.25+ (`brew install go`).
+Needs Docker Desktop. For running pieces outside Docker, Go 1.26+ (`brew install go`).
 
 ```bash
-make test      # unit tests (no network; uses the recorded sample)
-make run       # live English Wikipedia edits scroll by; Ctrl+C to stop
-make record N=5000   # save 5000 raw events to data/recording.jsonl.gz
+make up        # start Redpanda, its console, the ingester and the processor
+make logs      # watch edits flow in and SPIKE alerts appear
+make down      # stop everything
 ```
 
-Optional: `cp .env.example .env` to change settings (which wikis to print,
-contact info in the User-Agent, log level).
+Then open the Redpanda console at http://localhost:8081 → Topics to browse
+`wiki.recentchange` (raw edits), `wiki.detections` (alerts) and
+`wiki.trending` (top articles, refreshed every 5 s).
 
-## How the ingester works
+Other useful targets (`make help` lists all):
+
+```bash
+make test                       # unit tests, offline, race detector on
+make run                        # print live English Wikipedia edits in your terminal
+make record N=5000              # save 5000 raw events to data/recording.jsonl.gz
+make process-file FILE=...      # run spike detection over a recording, as fast as possible
+make replay FILE=... SPEED=10   # publish a recording into Kafka at 10x real time (0 = max)
+```
+
+## Architecture (so far)
 
 ```mermaid
 flowchart LR
-  WM["stream.wikimedia.org<br/>/v2/stream/recentchange<br/>(Server-Sent Events)"] -->|HTTP stream| C[SSE client<br/>reconnect + backoff]
-  C --> P[parse + drop canaries]
-  P --> OUT[print edits<br/>Phase 2: Kafka]
-  C -. last event id .-> CP[(checkpoint file)]
-  CP -. Last-Event-ID on reconnect .-> C
-  C -->|raw events| R[(recording .jsonl.gz)]
+  WM["Wikimedia EventStreams<br/>recentchange (SSE)"] -->|"HTTP stream,<br/>Last-Event-ID resume"| ING[Ingester<br/>Go]
+  ING -->|"key = wiki:title<br/>idempotent producer"| T1[("wiki.recentchange<br/>6 partitions")]
+  ING -. acked position .-> CP[(checkpoint)]
+  T1 --> PROC[Processor<br/>Go: windows + baseline + z-score]
+  PROC --> T2[(wiki.detections)]
+  PROC --> T3[(wiki.trending)]
+  REC[(recordings<br/>.jsonl.gz)] -->|replay| T1
+  REC -->|offline mode| PROC
 ```
 
-- **Resume without gaps.** Every event carries an `id` (its position in
-  Wikimedia's Kafka topics). We remember the last one and send it back as the
-  `Last-Event-ID` header on reconnect, so the server continues exactly after it.
-  It is also saved to `data/ingester.checkpoint` every 5 s, so restarting the
-  process resumes too.
-- **Expect disconnects.** Wikimedia closes every connection after 15 minutes, and
-  networks drop. The client reconnects forever with capped exponential backoff
-  plus jitter, and treats 30 s of silence as a dead connection.
-- **Fail fast on our own mistakes.** A 4xx such as 403 (bad User-Agent) stops the
-  ingester instead of hammering Wikimedia with retries; 429/5xx are retried.
-- **Recorded data for tests.** `testdata/recentchange_sample.jsonl.gz` is 3,000
-  real events. Tests replay it so they are deterministic and run offline.
+### Ingester
+- **Resume without gaps.** Each event's `id` is its stream position. On reconnect we
+  send it back as `Last-Event-ID` and the server continues right after it. Proof from
+  our own run: a recording made while the laptop slept for ~42 of 63 minutes still
+  has no gap longer than 0.5 s in event time.
+- **Never checkpoint past an un-acked event.** Kafka acks can return out of order,
+  so the checkpoint only advances over a contiguous prefix of acked events
+  (`internal/kafka/acktracker.go`). A crash at worst re-sends a few events; it
+  never skips one.
+- **Expect disconnects.** Wikimedia closes connections every 15 min; the client
+  reconnects with jittered exponential backoff and treats 30 s of silence as dead.
 
-See [docs/decisions.md](docs/decisions.md) for what was verified in Wikimedia's
-docs and why the code is shaped this way.
+### Processor and spike detection
+Per article (`internal/detect`):
+1. **Current rate:** human edits in a sliding 10-minute window.
+2. **Normal rate:** an exponentially decayed count (time constant 6 h) of edits
+   that have left the window, so a burst can't inflate its own baseline.
+3. **Score:** Poisson z-score `(k − λ) / √λ`, λ = edits the baseline expects per
+   window (floored at 0.5 for articles with no history).
+4. **Gates against false positives:** ≥ 5 edits, ≥ 3 distinct editors, no single
+   editor with more than 50% of the edits, and bot edits ignored.
+5. **Dedup:** one alert per spike (stable `alert_id`); new peaks update it; a new
+   alert needs 30 quiet minutes.
+
+Everything runs on event time, so replaying a recording 4,000× faster gives the same
+alerts as running live. State is in memory; on start or rebalance the processor
+re-reads the last 30 min of Kafka to rebuild its windows, and deterministic alert
+IDs make re-detected spikes harmless.
+
+### Measured so far (Phase 2)
+From `make process-file` over a 63-minute live recording (118,090 events, all wikis), on a MacBook:
+
+| Metric | Value |
+|---|---|
+| Live stream rate | ~29–35 events/s across all wikis |
+| Processor offline throughput (parse + detect, 1 core) | 143,245 events/s (≈4,576× real time) |
+| Human article edits on enwiki in that hour | 3,803 (2,923 bot edits skipped) |
+| Spike alerts opened | 2 |
+
+Detection quality is not measured yet; Phase 6 does that properly with hand labels.
+
+See [docs/decisions.md](docs/decisions.md) for verified facts about Wikimedia's
+stream and the reasoning behind each design choice.
 
 ## Layout
 
 ```
-cmd/ingester/        entry point: flags/env config, printing, stats, recording
+cmd/ingester/        SSE → Kafka (+ print / record)
+cmd/processor/       Kafka → spike detection → alerts + trending (or -file offline mode)
+cmd/replay/          recording → Kafka at any speed
 internal/sse/        SSE parser + resilient client (reconnect, Last-Event-ID, backoff)
+internal/detect/     sliding windows, decayed baseline, z-score, dedup
+internal/kafka/      topics, producer settings, ack tracker
 internal/wiki/       recentchange event model
-internal/recorder/   JSONL(.gz) record + replay
+internal/recorder/   JSONL(.gz) record + read
 internal/checkpoint/ atomic save/load of the stream position
-testdata/            recorded live stream sample
+testdata/            3,000-event live sample used by tests
 ```
