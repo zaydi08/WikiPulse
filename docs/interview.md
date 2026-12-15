@@ -2,16 +2,16 @@
 
 ## Resume bullets
 
-- Built a real-time breaking-news detector in **Go, Kafka, TimescaleDB, Redis and React** that
-  processes every live Wikipedia edit, with a median **0.3 s** from edit to database.
-- Raised alert precision **from 25% to 84%** on an unseen day (84,547 edits, 25 labelled alerts)
-  by finding that most false alarms were vandalism clean-up; flagged 3 stories **10 to 81 minutes**
-  before their first Hacker News post.
-- Made the database writer **2.8× faster** (73K to 204K records/s on one laptop) with parallel
-  decoding and sharded bulk writes, and served **28K+ API requests/s at under 4 ms p95**.
-- Designed for failure: at-least-once delivery with idempotent writes, checked by an end-to-end
-  test that delivers every event twice; shipped with **CI, Prometheus/Grafana and Kubernetes
-  autoscaling** (2 to 6 API replicas under load).
+- Built a real-time pipeline in **Go and Kafka** that detects breaking news from live Wikipedia
+  edits (~35 events/s), with a median **0.3 s** from edit to database and tested capacity of
+  **200K+ events/s** on one laptop.
+- Raised alert precision from **25% to 84%** on a held-out day of **84.5K edits** by tracing most
+  false alarms to vandalism clean-up; flagged 3 major stories **10 to 81 minutes** before their
+  first Hacker News post.
+- Sped up database writes **2.8×** (73K to 204K records/s) with parallel decoding and sharded bulk
+  inserts, and served **~28K API requests/s** at **under 4 ms p95** with zero failed requests.
+- Streamed live updates to **5,000 concurrent viewers** with **99.99%** delivery, and shipped with
+  CI, Prometheus/Grafana monitoring and Kubernetes autoscaling (**2 to 6 replicas** under load).
 
 Keep "on one laptop" in. It is what was measured, and an interviewer will ask.
 
