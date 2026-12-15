@@ -132,6 +132,7 @@ Percentiles are estimated from histogram buckets.
 |---|---|---|
 | Edit happens → received (all events) | 0.26 s | 0.63 s |
 | Edit happens → committed to Postgres (article edits) | 0.29 s | 0.71 s |
+| Same, rechecked over 5 minutes (2,794 edits) after the Phase 6 rebuild | 0.30 s | 0.91 s |
 
 ### Two problems the load tests found
 

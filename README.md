@@ -19,7 +19,7 @@ Everything here was measured, on one laptop (Apple M5 Pro) that also ran the loa
 |---|---|
 | **Alerts that were real events** | **84%** (21 of 25) on a day the detector had never seen, up from 25% |
 | **Head start on Hacker News** | 10, 15 and 81 minutes, on the three stories both covered |
-| **Edit to database, live** | 0.3 s median, 0.7 s p95 |
+| **Edit to database, live** | 0.3 s median, p95 under 1 s |
 | **Detection speed** | ~220,000 edits/s; Wikipedia sends about 35/s |
 | **Database writer** | 73,000 → 204,000 records/s after optimizing (**2.8×**) |
 | **API** | ~28,000 requests/s at 50 users, p95 under 4 ms, no failures |
