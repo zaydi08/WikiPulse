@@ -5,7 +5,7 @@
 //
 // Keys:
 //
-//	trending:{wiki}        sorted set  member = title, score = human edits in the window
+//	trending:{wiki}        sorted set  member = title, score = editors*1000 + edits in the window
 //	trending:{wiki}:meta   hash        title -> JSON with editors, z, spiking
 //	trending:snapshot      string      the full latest snapshot JSON (cache, 60 s TTL)
 package live
@@ -52,7 +52,8 @@ func (s *Store) WriteTrending(ctx context.Context, snap Snapshot, raw []byte) er
 			zs := make([]redis.Z, 0, len(arts))
 			fields := make([]any, 0, 2*len(arts))
 			for _, a := range arts {
-				zs = append(zs, redis.Z{Score: float64(a.Edits), Member: a.Title})
+				// Same order as the processor: distinct editors first, edits as tie-break.
+				zs = append(zs, redis.Z{Score: float64(a.Editors)*1000 + float64(a.Edits), Member: a.Title})
 				b, _ := json.Marshal(a)
 				fields = append(fields, a.Title, b)
 			}

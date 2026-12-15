@@ -158,13 +158,16 @@ func TestTrendingOrdersAndEvicts(t *testing.T) {
 		}
 	}
 	add("Old", 3, 0)
-	add("Hot", 4, 2*time.Hour)
-	add("Warm", 2, 2*time.Hour)
+	add("Hot", 4, 2*time.Hour)  // 4 editors
+	add("Warm", 2, 2*time.Hour) // 2 editors
+	for i := 0; i < 6; i++ {    // one person, 6 saves: busy, but fewer people than Hot
+		d.Observe(Edit{EventID: fmt.Sprint("solo", i), Wiki: "enwiki", Title: "Solo", User: "same", Time: t0.Add(2 * time.Hour)})
+	}
 	top := d.Trending(10)
-	if len(top) != 2 || top[0].Title != "Hot" || top[1].Title != "Warm" {
+	if len(top) != 3 || top[0].Title != "Hot" || top[1].Title != "Warm" || top[2].Title != "Solo" {
 		t.Fatalf("trending = %+v", top)
 	}
-	if d.Tracked() != 2 {
+	if d.Tracked() != 3 {
 		t.Errorf("idle article not evicted: tracked=%d", d.Tracked())
 	}
 }

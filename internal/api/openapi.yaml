@@ -1,0 +1,160 @@
+openapi: 3.1.0
+info:
+  title: WikiPulse API
+  version: 0.4.0
+  description: |
+    Real-time breaking-news detection from Wikipedia edits.
+
+    REST endpoints are rate limited per client IP with a Redis token bucket
+    (burst 60, refill 10/s). Responses include `X-RateLimit-Limit` and
+    `X-RateLimit-Remaining`; over the limit you get `429` with `Retry-After`.
+servers:
+  - url: http://localhost:8080
+paths:
+  /api/v1/trending:
+    get:
+      summary: Articles with the most human edits in the current 10-minute window
+      parameters:
+        - { name: wiki, in: query, schema: { type: string, default: enwiki } }
+        - { name: limit, in: query, schema: { type: integer, default: 25, minimum: 1, maximum: 100 } }
+      responses:
+        "200":
+          description: Latest trending snapshot (served from Redis)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TrendingSnapshot" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /api/v1/detections:
+    get:
+      summary: Incident feed, newest first (keyset pagination)
+      parameters:
+        - { name: kind, in: query, schema: { type: string, enum: [spike, edit_war, vandalism] } }
+        - { name: limit, in: query, schema: { type: integer, default: 50, minimum: 1, maximum: 200 } }
+        - name: before
+          in: query
+          description: Return incidents updated before this time. Pass `next_before` from the previous page.
+          schema: { type: string, format: date-time }
+      responses:
+        "200":
+          description: Page of detections
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  detections: { type: array, items: { $ref: "#/components/schemas/Detection" } }
+                  next_before: { type: string, format: date-time }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /api/v1/article:
+    get:
+      summary: One article's per-minute activity, incidents, latest edits and pageviews
+      parameters:
+        - { name: wiki, in: query, schema: { type: string, default: enwiki } }
+        - { name: title, in: query, required: true, schema: { type: string }, example: "The Voice (American TV series) season 30" }
+        - { name: hours, in: query, schema: { type: integer, default: 24, minimum: 1, maximum: 168 } }
+      responses:
+        "200":
+          description: Article history
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  wiki: { type: string }
+                  title: { type: string }
+                  minutes:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        minute: { type: string, format: date-time }
+                        human_edits: { type: integer }
+                        bot_edits: { type: integer }
+                        editors: { type: integer }
+                        reverts: { type: integer }
+                  detections: { type: array, items: { $ref: "#/components/schemas/Detection" } }
+                  recent_edits: { type: array, items: { type: object } }
+                  pageviews:
+                    type: array
+                    description: Daily human pageviews, last 30 complete days (Wikimedia Pageviews API, cached 6 h)
+                    items:
+                      type: object
+                      properties:
+                        date: { type: string, format: date }
+                        views: { type: integer }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /api/v1/stats:
+    get:
+      summary: Headline numbers (cached in Redis for 5 s; see X-Cache header)
+      responses:
+        "200": { description: Stats }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /api/v1/stream:
+    get:
+      summary: Live push channel (Server-Sent Events)
+      description: |
+        Long-lived `text/event-stream`. Event types:
+        - `edit`: a single article edit (`LiveEdit`)
+        - `trending`: a new trending snapshot (every ~5 s)
+        - `detection`: an incident opened or updated (`Alert`)
+        Comment lines (`: ping`) are sent every 15 s as keep-alives.
+        Browsers' `EventSource` reconnects automatically.
+      responses:
+        "200":
+          description: Event stream
+          content:
+            text/event-stream: {}
+  /healthz:
+    get: { summary: Liveness, responses: { "200": { description: ok } } }
+  /readyz:
+    get: { summary: Readiness (Postgres and Redis reachable), responses: { "200": { description: ready }, "503": { description: dependency down } } }
+components:
+  responses:
+    BadRequest:
+      description: Invalid parameter
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    RateLimited:
+      description: Too many requests
+      headers:
+        Retry-After: { schema: { type: integer }, description: Seconds to wait }
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  schemas:
+    Error:
+      type: object
+      properties: { error: { type: string } }
+    ArticleRate:
+      type: object
+      properties:
+        wiki: { type: string }
+        title: { type: string }
+        edits: { type: integer, description: Human edits in the window }
+        editors: { type: integer }
+        expected: { type: number, description: Edits the article's baseline predicts for one window }
+        z: { type: number }
+        spiking: { type: boolean }
+    TrendingSnapshot:
+      type: object
+      properties:
+        as_of: { type: string, format: date-time }
+        generated_at: { type: string, format: date-time }
+        window: { type: string }
+        articles: { type: array, items: { $ref: "#/components/schemas/ArticleRate" } }
+    Detection:
+      type: object
+      properties:
+        alert_id: { type: string }
+        kind: { type: string, enum: [spike, edit_war, vandalism] }
+        wiki: { type: string }
+        title: { type: string }
+        started_at: { type: string, format: date-time }
+        last_at: { type: string, format: date-time }
+        stored_at: { type: string, format: date-time }
+        updates: { type: integer }
+        peak_edits: { type: integer }
+        editors: { type: integer }
+        expected: { type: number }
+        z: { type: number }
+        reverts: { type: integer }
+        participants: { type: array, items: { type: string } }

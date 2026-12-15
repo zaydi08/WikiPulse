@@ -6,31 +6,42 @@ WikiPulse listens to every edit on every Wikimedia wiki as it happens and flags
 articles whose edit rate suddenly spikes (breaking events), edit wars, and
 vandalism bursts.
 
-> **Status: Phase 3 of 6.** Live ingestion into Kafka (Redpanda), a stream
+> **Status: Phase 4 of 6.** Live ingestion into Kafka (Redpanda), a stream
 > processor that detects spikes, edit wars and vandalism bursts, PostgreSQL
-> (TimescaleDB) storage and a Redis trending list all run with one command.
-> The API and the dashboard come next.
+> (TimescaleDB) storage, a Redis trending list, a REST + live-streaming API and
+> a live website all run with one command. Monitoring and load tests come next.
 
 ## Quick start
 
 Needs Docker Desktop. For running pieces outside Docker, Go 1.26+ (`brew install go`).
 
 ```bash
-make up        # start Redpanda, console, Postgres, Redis, ingester, processor, store
+make up        # start everything, then open http://localhost:8080
 make logs      # watch edits flow in and SPIKE / VANDALISM / EDIT_WAR alerts appear
 make psql      # SQL shell: try  SELECT kind, title, started_at FROM detections ORDER BY last_at DESC;
 make down      # stop everything (data volumes are kept)
 ```
 
-Then open the Redpanda console at http://localhost:8081 → Topics to browse
-`wiki.recentchange` (raw edits), `wiki.detections` (alerts) and
-`wiki.trending` (top articles, refreshed every 5 s).
+Then open **http://localhost:8080**. That's the WikiPulse website:
+
+- **The pulse:** every English Wikipedia edit of the last 60 seconds as a moving dot
+  (height = bytes added or removed; orange = a revert). Hover a dot, click to open the article.
+- **Trending now:** articles ranked by how many *different people* are editing them in the
+  last 10 minutes. Rows slide when the ranking changes and glow when they are spiking.
+- **Alerts:** breaking-news spikes, edit wars and vandalism bursts, each with one
+  plain-English sentence on why it fired.
+- **Article view:** click any title for edits per minute (alerts marked), 30 days of
+  Wikipedia pageviews, the incidents, and the latest edits with links to their diffs.
+
+The API is documented at http://localhost:8080/api/docs (OpenAPI 3.1). The Redpanda
+console at http://localhost:8081 is a third-party admin tool for peeking at the raw Kafka topics.
 
 Other useful targets (`make help` lists all):
 
 ```bash
 make test                       # unit tests, offline, race detector on
 make test-integration           # + tests against the real Postgres and Redis (after make up)
+make web-dev                    # website with hot reload on http://localhost:5173 (needs Node 20+)
 make explain                    # time the article-history query (EXPLAIN ANALYZE, median of 25)
 make run                        # print live English Wikipedia edits in your terminal
 make record N=5000              # save 5000 raw events to data/recording.jsonl.gz
@@ -113,6 +124,19 @@ Detection quality is not measured yet; Phase 6 does that properly with hand labe
   article-history query from **3.07 ms to 0.17 ms** (median of 25 runs); see
   [docs/performance.md](docs/performance.md).
 
+### API and website (Phase 4)
+- Go standard library HTTP server: `GET /api/v1/{trending,detections,article,stats}` and
+  `GET /api/v1/stream`, a Server-Sent Events stream of edits, alerts and trending updates.
+  SSE, not WebSockets: the data only flows server → browser, and SSE reconnects by itself.
+- Each browser gets its own small buffer; a slow client loses messages instead of slowing
+  everyone else down (tested).
+- Rate limit: a token bucket in Redis (Lua script, so check-and-take is atomic across API
+  replicas), 60-request burst then 10/s per IP. If Redis is down it lets requests through.
+- Article pageviews come from the Wikimedia Pageviews API, cached in Redis for 6 hours.
+- The website is React + TypeScript + Vite, built into static files the Go API serves,
+  so there is one server and one port. The pulse is drawn on a `<canvas>` because
+  hundreds of moving dots at 60 fps would be too many DOM nodes.
+
 See [docs/decisions.md](docs/decisions.md) for verified facts about Wikimedia's
 stream and the reasoning behind each design choice.
 
@@ -123,6 +147,9 @@ cmd/ingester/        SSE → Kafka (+ print / record)
 cmd/processor/       Kafka → spike detection → alerts + trending (or -file offline mode)
 cmd/replay/          recording → Kafka at any speed
 cmd/store/           Kafka → Postgres + Redis (or -load a recording)
+cmd/api/             REST + SSE API, serves the website
+internal/api/        handlers, SSE hub, rate limiter, pageviews, OpenAPI spec
+web/                 the website (React + TypeScript + Vite)
 internal/store/      Postgres access + embedded SQL migrations
 internal/live/       Redis trending sorted sets
 scripts/             benchmarks (explain_bench.sh)

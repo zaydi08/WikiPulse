@@ -322,12 +322,14 @@ func (d *Detector) Trending(n int) []ArticleRate {
 		out = append(out, ArticleRate{Wiki: st.wiki, Title: st.title, Edits: k, Editors: editors,
 			Expected: round2(lambda), Z: round2(z), Spiking: st.active})
 	}
+	// Rank by distinct people first, then edits: five people editing once each is
+	// a stronger "something is happening" signal than one person saving five times.
 	sort.Slice(out, func(i, j int) bool {
-		if out[i].Edits != out[j].Edits {
-			return out[i].Edits > out[j].Edits
-		}
 		if out[i].Editors != out[j].Editors {
 			return out[i].Editors > out[j].Editors
+		}
+		if out[i].Edits != out[j].Edits {
+			return out[i].Edits > out[j].Edits
 		}
 		return out[i].Wiki+out[i].Title < out[j].Wiki+out[j].Title
 	})

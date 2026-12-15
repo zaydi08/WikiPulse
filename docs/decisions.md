@@ -132,3 +132,24 @@ than 0.5 s.
 - **Index added from evidence, not guesswork.** See [performance.md](performance.md):
   the article-history query went from a full chunk scan (3.07 ms median) to an index
   scan (0.17 ms).
+
+## Phase 4: API, live push, website
+
+- **SSE over WebSockets.** Data only flows server → browser. SSE is plain HTTP,
+  works through proxies, and the browser's `EventSource` reconnects on its own.
+  WebSockets would add a protocol and reconnect logic for no benefit here.
+- **Fan-out with per-client buffers.** The API reads Kafka once (no consumer group,
+  starting at the newest message, since a live view does not need history) and
+  copies each message to every browser's buffer. A full buffer drops that client's
+  message instead of blocking: one slow phone must not stall every viewer.
+- **Rate limiting in Redis, not in memory.** With several API replicas behind a load
+  balancer, an in-memory limiter would give each client N× the limit. The token
+  bucket is one Lua script so read-refill-take is atomic. It fails open: losing
+  Redis should degrade protection, not take the site down.
+- **Trending ranks people, not saves.** One editor saving 7 times is not news;
+  3 people each editing once might be. Score = editors × 1000 + edits.
+- **One server for the site.** Vite builds static files; the Go API serves them with
+  an SPA fallback. One port, one container, no CORS.
+- **Pageviews as a second signal.** Edits measure what writers do; pageviews measure
+  what readers do. Fetched on demand per article and cached for 6 h, because the
+  daily numbers only change once a day.

@@ -3,20 +3,20 @@ SHELL := /bin/bash
 -include .env
 export
 
-.PHONY: help up down logs ps psql test-integration explain build run record replay process-file test cover lint fmt clean
+.PHONY: help up down logs ps psql test-integration explain build run record replay process-file test cover lint fmt clean web web-dev
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*?## "}{printf "  \033[36m%-10s\033[0m %s\n",$$1,$$2}'
 
 up: ## Start the whole stack in Docker
 	docker compose up -d --build
-	@echo "Redpanda console: http://localhost:8081   |   make logs to watch"
+	@echo "WikiPulse:  http://localhost:8080   (API docs: /api/docs, Kafka console: http://localhost:8081)"
 
 down: ## Stop the stack (keeps data volumes)
 	docker compose down
 
-logs: ## Follow ingester, processor and store logs
-	docker compose logs -f --tail 20 ingester processor store
+logs: ## Follow ingester, processor, store and api logs
+	docker compose logs -f --tail 20 ingester processor store api
 
 ps: ## Show container status
 	docker compose ps
@@ -26,6 +26,12 @@ psql: ## Open a SQL shell on the WikiPulse database
 
 explain: ## Time the article-history query (median of 25 EXPLAIN ANALYZE runs)
 	scripts/explain_bench.sh
+
+web: ## Build the website (needs Node 20+); the API serves web/dist
+	cd web && npm ci --no-audit --no-fund && npm run build
+
+web-dev: ## Website with hot reload on :5173 (proxies /api to :8080, so run make up first)
+	cd web && npm run dev
 
 build: ## Compile all binaries into bin/
 	go build -o bin/ ./cmd/...

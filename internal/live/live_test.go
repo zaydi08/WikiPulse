@@ -32,13 +32,13 @@ func TestWriteTrendingReplacesAtomically(t *testing.T) {
 		}
 	}
 	write(detect.ArticleRate{Wiki: "enwiki", Title: "Old", Edits: 9}, detect.ArticleRate{Wiki: "enwiki", Title: "Hot", Edits: 4})
-	write(detect.ArticleRate{Wiki: "enwiki", Title: "Hot", Edits: 7}, detect.ArticleRate{Wiki: "enwiki", Title: "New", Edits: 2})
+	write(detect.ArticleRate{Wiki: "enwiki", Title: "Hot", Edits: 7, Editors: 3}, detect.ArticleRate{Wiki: "enwiki", Title: "New", Edits: 2, Editors: 1})
 
 	top, err := s.TopTrending(ctx, "enwiki", 10)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(top) != 2 || top[0].Member != "Hot" || top[0].Score != 7 || top[1].Member != "New" {
+	if len(top) != 2 || top[0].Member != "Hot" || top[0].Score != 3007 || top[1].Member != "New" {
 		t.Fatalf("top = %+v; the second snapshot should fully replace the first", top)
 	}
 	if n, _ := s.R.HLen(ctx, TrendingKey("enwiki")+":meta").Result(); n != 2 {

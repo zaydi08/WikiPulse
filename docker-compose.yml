@@ -109,6 +109,27 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  api:
+    # REST API + live stream + the website: http://localhost:8080
+    build: .
+    entrypoint: ["/usr/local/bin/api"]
+    environment:
+      WIKIPULSE_BROKERS: redpanda:9092
+      DATABASE_URL: postgres://wikipulse:${POSTGRES_PASSWORD:-wikipulse}@postgres:5432/wikipulse?sslmode=disable
+      REDIS_ADDR: redis:6379
+      WEB_DIR: /web
+      WIKIPULSE_CONTACT: ${WIKIPULSE_CONTACT:-https://github.com/zaydi08/WikiPulse}
+    ports:
+      - "8080:8080"
+    depends_on:
+      redpanda:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
 volumes:
   pg-data:
   redpanda-data:
