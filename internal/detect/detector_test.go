@@ -181,3 +181,38 @@ func TestIDSetBounded(t *testing.T) {
 		t.Error("ring set did not evict oldest / remember newest")
 	}
 }
+
+func TestVandalismCleanupIsNotNews(t *testing.T) {
+	d := New(Config{})
+	// One vandal, reverted each time by a different patroller: 4 people, 6 edits.
+	for i := 0; i < 6; i++ {
+		e := Edit{EventID: fmt.Sprint(i), Wiki: "enwiki", Title: "Ski", User: "vandal", Time: t0.Add(time.Duration(i) * time.Minute)}
+		if i%2 == 1 {
+			e.User, e.IsRevert, e.RevertedUser = fmt.Sprintf("patroller%d", i), true, "vandal"
+		}
+		if a, ok := d.Observe(e); ok {
+			t.Fatalf("cleanup alerted as a spike: %+v", a)
+		}
+	}
+	if tr := d.Trending(10); len(tr) != 0 {
+		t.Errorf("undone edits should not trend: %+v", tr)
+	}
+}
+
+func TestNewsSurvivesSomeVandalism(t *testing.T) {
+	d := New(Config{})
+	opened := false
+	for i, u := range []string{"a", "vandal", "patroller", "b", "c", "d", "e"} {
+		e := Edit{EventID: fmt.Sprint(i), Wiki: "enwiki", Title: "Breaking", User: u, Time: t0.Add(time.Duration(i) * 30 * time.Second)}
+		if u == "patroller" {
+			e.IsRevert, e.RevertedUser = true, "vandal"
+		}
+		a, ok := d.Observe(e)
+		if opened = opened || ok; ok && (a.Edits != 5 || a.Editors != 5) {
+			t.Errorf("counts should exclude the vandal and the patroller: %+v", a)
+		}
+	}
+	if !opened {
+		t.Error("five genuine editors should still alert")
+	}
+}

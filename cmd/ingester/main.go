@@ -79,7 +79,7 @@ func loadConfig() config {
 	flag.IntVar(&cfg.partitions, "partitions", 6, "partitions to create for new topics")
 	flag.StringVar(&cfg.metricsAddr, "metrics", env("METRICS_ADDR", ""), "serve Prometheus metrics here, e.g. :9100 (empty = off)")
 	flag.BoolVar(&cfg.recordArticles, "record-articles", false, "record only article edits on the -wikis wikis (much smaller files)")
-	flag.Func("until", "stop at the first event at or after this RFC 3339 time (for backfills with ?since= in -url)", func(v string) (err error) {
+	flag.Func("until", "record nothing at or after this RFC 3339 time, and stop once the stream is past it (for backfills with ?since= in -url)", func(v string) (err error) {
 		cfg.until, err = time.Parse(time.RFC3339, v)
 		return err
 	})
@@ -185,6 +185,7 @@ func run(cfg config, logger *slog.Logger) error {
 
 	logger.Info("starting ingester", "user_agent", client.UserAgent, "print_wikis", keys(cfg.wikis))
 	start := time.Now()
+	pastUntil := 0 // article edits in a row at or after cfg.until
 	err := client.Run(ctx, func(ev sse.Event) error {
 		st.events.Add(1)
 		metrics.IngestEvents.Inc()
@@ -198,8 +199,18 @@ func run(cfg config, logger *slog.Logger) error {
 				if err != nil || rc.IsCanary() {
 					return nil
 				}
-				if !cfg.until.IsZero() && rc.IsArticleEdit() && !rc.Meta.DT.Before(cfg.until) {
-					return errDone
+				if !cfg.until.IsZero() && rc.IsArticleEdit() {
+					if rc.Meta.DT.Before(cfg.until) {
+						pastUntil = 0
+					} else {
+						// A late timestamp isn't the end. History comes back as one stream
+						// per data centre, and the quiet one can race days ahead of the
+						// busy one. Only a long unbroken run means both are past the end.
+						if pastUntil++; pastUntil >= 20_000 {
+							return errDone
+						}
+						return nil
+					}
 				}
 				if cfg.recordArticles && (!rc.IsArticleEdit() || (len(cfg.wikis) > 0 && !cfg.wikis[rc.Wiki])) {
 					return nil

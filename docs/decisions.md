@@ -166,3 +166,18 @@ than 0.5 s.
   user feels. It includes Wikimedia's own delay.
 - **Benchmarks use their own topics, database and Redis db** on the running stack
   (`KAFKA_TOPIC_PREFIX=bench.`), so they don't mix with live data.
+
+## Phase 6: evaluation, CI, Kubernetes
+
+- **Undone edits are not news.** Reverts, and the edits they undo, no longer count toward a
+  spike. Found on one day, measured on another: precision went from 25% to 84%
+  ([evaluation.md](evaluation.md)).
+- **Develop on one day, score on another.** Tuning and scoring on the same day would measure
+  how well the rule memorised that day.
+- **Wikimedia's history arrives out of order.** `?since=` replays one stream per data centre,
+  and the quiet one can run days ahead of the busy one. Backfills are sorted before scoring.
+- **24 hours of warmup.** With 30 minutes, a restart in the middle of an incident gave it a new
+  ID and a duplicate alert. The processor now re-reads a day of Kafka, which takes seconds.
+- **One processor replica.** Each builds the whole trending list, so two would each publish half.
+  The API scales out; the processor would need a merge step first.
+- **Migrations take a database lock**, because Kubernetes starts several pods at once.

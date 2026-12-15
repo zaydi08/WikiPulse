@@ -127,14 +127,15 @@ func (p *pipeline) handle(data []byte) []detect.Alert {
 		return nil
 	}
 	rc.Meta.DT = clampFuture(rc.Meta.DT, time.Now())
+	rv := rc.Revert()
 	var out []detect.Alert
 	if a, ok := p.det.Observe(detect.Edit{
 		EventID: rc.Meta.ID, Wiki: rc.Wiki, Title: rc.Title,
 		User: rc.User, Bot: rc.Bot, Time: rc.Meta.DT,
+		IsRevert: rv.IsRevert, RevertedUser: rv.RevertedUser,
 	}); ok {
 		out = append(out, a)
 	}
-	rv := rc.Revert()
 	out = append(out, p.conf.Observe(detect.ConflictEdit{
 		EventID: rc.Meta.ID, Wiki: rc.Wiki, Title: rc.Title, User: rc.User, Bot: rc.Bot,
 		Unregistered: wiki.IsUnregistered(rc.User), Time: rc.Meta.DT,

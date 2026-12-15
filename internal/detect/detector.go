@@ -20,7 +20,10 @@
 //     - no single editor making more than MaxTopShare of the window's edits
 //     (a crowd reacting to news looks different from one busy editor plus
 //     two passers-by),
-//     - bot edits are ignored entirely (bots do mass maintenance runs).
+//     - bot edits are ignored entirely (bots do mass maintenance runs),
+//     - reverts, and the edits they undo, are not counted. A vandal and the three
+//     patrollers cleaning up look like a crowd, but nothing has happened in the
+//     world. On the Dec 8 development day this pattern caused most false alarms.
 //  5. Dedup: once an article alerts, it stays "active" and won't open a new alert
 //     until it has been quiet for Cooldown. While active, new peaks update the
 //     same alert (same AlertID), so downstream writes are idempotent upserts.
@@ -46,6 +49,9 @@ type Edit struct {
 	User    string
 	Bot     bool
 	Time    time.Time
+
+	IsRevert     bool   // this edit undoes someone else's
+	RevertedUser string // whose edits it undoes, "" if the summary doesn't say
 }
 
 // Key identifies an article across wikis.
@@ -149,8 +155,9 @@ type ArticleRate struct {
 }
 
 type windowEdit struct {
-	t    time.Time
-	user string
+	t      time.Time
+	user   string
+	undone bool // a revert, or an edit that was reverted: not evidence of news
 }
 
 type articleState struct {
@@ -221,7 +228,14 @@ func (d *Detector) Observe(e Edit) (Alert, bool) {
 		d.articles[e.Key()] = st
 	}
 	d.advance(st, e.Time)
-	st.window = append(st.window, windowEdit{t: e.Time, user: e.User})
+	if e.IsRevert && e.RevertedUser != "" {
+		for i := range st.window {
+			if st.window[i].user == e.RevertedUser {
+				st.window[i].undone = true
+			}
+		}
+	}
+	st.window = append(st.window, windowEdit{t: e.Time, user: e.User, undone: e.IsRevert})
 	if e.Time.After(st.lastEdit) {
 		st.lastEdit = e.Time
 	}
@@ -285,6 +299,9 @@ func (st *articleState) topEditorEdits() int {
 	counts := make(map[string]int, len(st.window))
 	top := 0
 	for _, w := range st.window {
+		if w.undone {
+			continue
+		}
 		counts[w.user]++
 		top = max(top, counts[w.user])
 	}
@@ -292,10 +309,14 @@ func (st *articleState) topEditorEdits() int {
 }
 
 // score returns the window count, distinct editors, expected count λ and z.
+// Only edits that still stand are counted; the baseline includes every edit.
 func (d *Detector) score(st *articleState) (k, editors int, lambda, z float64) {
-	k = len(st.window)
-	users := make(map[string]struct{}, k)
+	users := make(map[string]struct{}, len(st.window))
 	for _, w := range st.window {
+		if w.undone {
+			continue
+		}
+		k++
 		users[w.user] = struct{}{}
 	}
 	// base/τ is the decayed estimate of edits per second; times window = per window.
@@ -319,6 +340,9 @@ func (d *Detector) Trending(n int) []ArticleRate {
 			continue
 		}
 		k, editors, lambda, z := d.score(st)
+		if k == 0 {
+			continue // everything in the window was undone
+		}
 		out = append(out, ArticleRate{Wiki: st.wiki, Title: st.title, Edits: k, Editors: editors,
 			Expected: round2(lambda), Z: round2(z), Spiking: st.active})
 	}

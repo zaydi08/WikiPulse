@@ -35,18 +35,13 @@ func TestDetectsRecordedIncidents(t *testing.T) {
 		}
 	}
 	want := []string{
-		"spike Graduation 02:26:37",
 		"vandalism Word (disambiguation) 02:46:00",
-		"spike Candidates of the 2027 New South Wales state election 02:48:57",
 		"vandalism Perry Groves 03:17:40",
 		"vandalism Blake Baker 03:26:39",
 		"spike The Art of Seduction 03:30:51",
-		"spike Flowery Branch High School 03:32:04",
 		"spike The Voice (American TV series) season 30 03:59:00",
 		"spike 2026 Jacksonville Jaguars season 04:11:07",
 		"spike 2026 Pittsburgh Steelers season 04:13:02",
-		"spike Dar-e-Nijaat 05:20:50",
-		"spike Michael Caine 05:24:45",
 		"vandalism Michael Caine 05:27:01",
 		"vandalism Dar-e-Nijaat 05:44:57",
 	}

@@ -31,7 +31,7 @@ for _ in $(seq 30); do curl -sf "$API/readyz" >/dev/null && break; sleep 0.5; do
 
 count() { curl -sf "$API/api/v1/detections?limit=200&kind=$1" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["detections"]))'; }
 check() { [[ "$2" == "$3" ]] && echo "ok   $1 = $2" || fail "$1 = $2, want $3"; }
-check "breaking-news alerts" "$(count spike)" 9
+check "breaking-news alerts" "$(count spike)" 4
 check "vandalism alerts" "$(count vandalism)" 5
 check "edit wars" "$(count edit_war)" 0
 check "edits stored (each once)" "$(docker compose exec -T postgres psql -U wikipulse -d "$ID" -qAtc 'SELECT count(*) FROM edits')" 219
