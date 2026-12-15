@@ -1,0 +1,12 @@
+# build output
+/bin/
+# local runtime data: checkpoints, ad-hoc recordings (testdata/ IS committed)
+/data/
+# secrets / local config
+.env
+*.local
+# editors / OS
+.DS_Store
+.idea/
+.vscode/
+coverage.out
