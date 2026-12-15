@@ -169,3 +169,21 @@ func TestParallelInsertIsIdempotent(t *testing.T) {
 		}
 	}
 }
+
+// Replicas that start together must not trip over each other's migrations.
+func TestConcurrentMigrate(t *testing.T) {
+	db := testDB(t)
+	ctx := context.Background()
+	if _, err := db.Pool.Exec(ctx, `DROP TABLE edits, detections, schema_migrations`); err != nil {
+		t.Fatal(err)
+	}
+	errs := make(chan error, 3)
+	for range 3 {
+		go func() { _, err := db.Migrate(ctx); errs <- err }()
+	}
+	for range 3 {
+		if err := <-errs; err != nil {
+			t.Error(err)
+		}
+	}
+}

@@ -70,7 +70,7 @@ func loadConfig() config {
 	flag.StringVar(&brokers, "brokers", env("WIKIPULSE_BROKERS", "localhost:19092"), "Kafka/Redpanda brokers")
 	flag.StringVar(&cfg.group, "group", env("PROCESSOR_GROUP", "wikipulse-processor"), "consumer group id")
 	flag.StringVar(&wikis, "wikis", env("PROCESSOR_WIKIS", "enwiki"), "comma-separated wikis to analyse (empty = all)")
-	flag.DurationVar(&cfg.warmup, "warmup", envDur("PROCESSOR_WARMUP", 30*time.Minute), "on start, re-read this much history to rebuild windows")
+	flag.DurationVar(&cfg.warmup, "warmup", envDur("PROCESSOR_WARMUP", 24*time.Hour), "on start, re-read this much history to rebuild windows")
 	flag.DurationVar(&cfg.trendingEvery, "trending-every", envDur("TRENDING_EVERY", 5*time.Second), "how often to publish the trending list")
 	flag.IntVar(&cfg.trendingTop, "trending-top", 25, "articles in the trending list")
 	flag.StringVar(&cfg.file, "file", "", "offline mode: read this recording instead of Kafka")
@@ -153,6 +153,9 @@ func clampFuture(t, now time.Time) time.Time {
 	return t
 }
 
+// catchingUp is the backlog (records) above which the live view is paused.
+const catchingUp = 2000
+
 // TrendingSnapshot is what the processor publishes every few seconds.
 type TrendingSnapshot struct {
 	AsOf        time.Time            `json:"as_of"`        // event time
@@ -218,7 +221,9 @@ func runKafka(ctx context.Context, cfg config, logger *slog.Logger) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-trendTick.C:
-			if p.det.Now().IsZero() {
+			// While catching up, partitions are at different points in time, so "now"
+			// is ahead of events still to come: don't expire or publish anything yet.
+			if p.det.Now().IsZero() || lag.Total() > catchingUp {
 				continue
 			}
 			p.conf.Sweep(p.det.Now())

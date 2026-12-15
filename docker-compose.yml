@@ -88,7 +88,7 @@ services:
       METRICS_ADDR: ":9100"   # scraped by Prometheus inside the Docker network
       WIKIPULSE_BROKERS: redpanda:9092
       PROCESSOR_WIKIS: ${PROCESSOR_WIKIS:-enwiki}
-      PROCESSOR_WARMUP: ${PROCESSOR_WARMUP:-30m}
+      PROCESSOR_WARMUP: ${PROCESSOR_WARMUP:-24h}
       LOG_LEVEL: ${LOG_LEVEL:-info}
     depends_on:
       redpanda:

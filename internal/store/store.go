@@ -64,9 +64,25 @@ func Open(ctx context.Context, url string) (*DB, error) {
 
 func (db *DB) Close() { db.Pool.Close() }
 
+// migrateLock is an arbitrary fixed number shared by every WikiPulse process.
+const migrateLock = 7235001
+
 // Migrate applies any migrations/NNN_*.sql not yet recorded, in order, each in
 // its own transaction. Tiny on purpose: one table, one loop, no framework.
+//
+// Several services and replicas may start at once, so a Postgres advisory lock
+// lets one migrate while the others wait and then find nothing left to do.
 func (db *DB) Migrate(ctx context.Context) ([]string, error) {
+	lock, err := db.Pool.Acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Release()
+	if _, err := lock.Exec(ctx, `SELECT pg_advisory_lock($1)`, migrateLock); err != nil {
+		return nil, err
+	}
+	defer lock.Exec(context.WithoutCancel(ctx), `SELECT pg_advisory_unlock($1)`, migrateLock)
+
 	if _, err := db.Pool.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
 		name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`); err != nil {
 		return nil, err

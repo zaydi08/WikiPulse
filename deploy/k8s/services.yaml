@@ -1,0 +1,125 @@
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: wikipulse}
+data:
+  WIKIPULSE_BROKERS: redpanda:9092
+  REDIS_ADDR: redis:6379
+  METRICS_ADDR: ":9100"
+  WIKIPULSE_CONTACT: https://github.com/zaydi08/WikiPulse
+---
+# Exactly one ingester: two would publish every event twice (harmless but wasteful).
+# Its checkpoint is on a volume, so a replacement pod resumes without gaps.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: ingester}
+spec:
+  serviceName: ingester
+  replicas: 1
+  selector: {matchLabels: {app: ingester}}
+  template:
+    metadata: {labels: {app: ingester}}
+    spec:
+      securityContext: {runAsNonRoot: true, runAsUser: 65532, fsGroup: 65532}
+      containers:
+        - name: ingester
+          image: wikipulse
+          command: [/usr/local/bin/ingester, -quiet, -stats-every, 60s]
+          envFrom: [{configMapRef: {name: wikipulse}}]
+          env: [{name: WIKIPULSE_CHECKPOINT, value: /data/ingester.checkpoint}]
+          ports: [{name: metrics, containerPort: 9100}]
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 512Mi}
+          volumeMounts: [{name: data, mountPath: /data}]
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: {requests: {storage: 100Mi}}
+---
+# One processor. Detection itself would split across replicas (each owns whole
+# articles via Kafka partitions), but the trending list is built by one process,
+# so scaling this out first needs a step that merges per-replica lists.
+# One instance handles thousands of times the live traffic.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: processor}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: processor}}
+  template:
+    metadata: {labels: {app: processor}}
+    spec:
+      securityContext: {runAsNonRoot: true, runAsUser: 65532}
+      containers:
+        - name: processor
+          image: wikipulse
+          command: [/usr/local/bin/processor]
+          envFrom: [{configMapRef: {name: wikipulse}}]
+          ports: [{name: metrics, containerPort: 9100}]
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {memory: 1Gi}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: store}
+spec:
+  selector: {matchLabels: {app: store}}
+  template:
+    metadata: {labels: {app: store}}
+    spec:
+      securityContext: {runAsNonRoot: true, runAsUser: 65532}
+      containers:
+        - name: store
+          image: wikipulse
+          command: [/usr/local/bin/store]
+          envFrom: [{configMapRef: {name: wikipulse}}]
+          env:
+            - name: POSTGRES_PASSWORD
+              valueFrom: {secretKeyRef: {name: wikipulse-db, key: password}}
+            - name: DATABASE_URL
+              value: postgres://wikipulse:$(POSTGRES_PASSWORD)@postgres:5432/wikipulse?sslmode=disable
+          ports: [{name: metrics, containerPort: 9100}]
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {memory: 1Gi}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: api}
+spec:
+  selector: {matchLabels: {app: api}}
+  template:
+    metadata: {labels: {app: api}}
+    spec:
+      securityContext: {runAsNonRoot: true, runAsUser: 65532}
+      containers:
+        - name: api
+          image: wikipulse
+          command: [/usr/local/bin/api]
+          envFrom: [{configMapRef: {name: wikipulse}}]
+          env:
+            - name: POSTGRES_PASSWORD
+              valueFrom: {secretKeyRef: {name: wikipulse-db, key: password}}
+            - name: DATABASE_URL
+              value: postgres://wikipulse:$(POSTGRES_PASSWORD)@postgres:5432/wikipulse?sslmode=disable
+            - {name: WEB_DIR, value: /web}
+          ports: [{name: http, containerPort: 8080}, {name: metrics, containerPort: 9100}]
+          readinessProbe: # Postgres and Redis reachable: ready for traffic
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 5
+          livenessProbe: # only "is the process alive": a database outage must not restart every pod
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+          resources:
+            requests: {cpu: 100m, memory: 64Mi}
+            limits: {memory: 512Mi}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: api}
+spec:
+  selector: {app: api}
+  ports: [{port: 80, targetPort: http}]

@@ -47,6 +47,8 @@ type config struct {
 	brokers        []string
 	partitions     int
 	metricsAddr    string
+	recordArticles bool
+	until          time.Time
 }
 
 func main() {
@@ -76,6 +78,11 @@ func loadConfig() config {
 	flag.StringVar(&brokers, "brokers", env("WIKIPULSE_BROKERS", ""), "Kafka/Redpanda brokers, e.g. localhost:19092 (empty = don't publish)")
 	flag.IntVar(&cfg.partitions, "partitions", 6, "partitions to create for new topics")
 	flag.StringVar(&cfg.metricsAddr, "metrics", env("METRICS_ADDR", ""), "serve Prometheus metrics here, e.g. :9100 (empty = off)")
+	flag.BoolVar(&cfg.recordArticles, "record-articles", false, "record only article edits on the -wikis wikis (much smaller files)")
+	flag.Func("until", "stop at the first event at or after this RFC 3339 time (for backfills with ?since= in -url)", func(v string) (err error) {
+		cfg.until, err = time.Parse(time.RFC3339, v)
+		return err
+	})
 	flag.Parse()
 	cfg.brokers = kafka.Brokers(brokers)
 
@@ -186,6 +193,18 @@ func run(cfg config, logger *slog.Logger) error {
 			return nil
 		}
 		if rec != nil {
+			if cfg.recordArticles || !cfg.until.IsZero() {
+				rc, err := wiki.Parse([]byte(ev.Data))
+				if err != nil || rc.IsCanary() {
+					return nil
+				}
+				if !cfg.until.IsZero() && rc.IsArticleEdit() && !rc.Meta.DT.Before(cfg.until) {
+					return errDone
+				}
+				if cfg.recordArticles && (!rc.IsArticleEdit() || (len(cfg.wikis) > 0 && !cfg.wikis[rc.Wiki])) {
+					return nil
+				}
+			}
 			if err := rec.Write(recorder.Record{ID: ev.ID, Event: ev.Type, Data: []byte(ev.Data)}); err != nil {
 				return fmt.Errorf("record: %w", err)
 			}

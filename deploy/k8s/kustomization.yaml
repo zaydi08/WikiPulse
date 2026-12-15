@@ -1,0 +1,12 @@
+# kubectl apply -k deploy/k8s     (or `make k8s-up` for a local kind cluster)
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: wikipulse
+resources:
+  - namespace.yaml
+  - infra.yaml
+  - services.yaml
+  - autoscaling.yaml
+images:
+  - name: wikipulse
+    newTag: local

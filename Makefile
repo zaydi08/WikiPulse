@@ -3,7 +3,7 @@ SHELL := /bin/bash
 -include .env
 export
 
-.PHONY: help up down logs ps psql test-integration explain build run record replay process-file test cover lint fmt clean web web-dev bench bench-api bench-stream
+.PHONY: help up down logs ps psql test-integration explain build run record replay process-file test cover lint fmt clean web web-dev k8s-up k8s-down e2e bench bench-api bench-stream
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*?## "}{printf "  \033[36m%-10s\033[0m %s\n",$$1,$$2}'
@@ -56,6 +56,15 @@ test: ## Run unit tests with the race detector
 test-integration: ## Tests incl. real Postgres + Redis (needs `make up`)
 	WIKIPULSE_TEST_PG='postgres://wikipulse:wikipulse@localhost:5432/postgres?sslmode=disable' \
 	WIKIPULSE_TEST_REDIS=localhost:6379 go test -race -count=1 ./...
+
+k8s-up: ## Run everything on a local Kubernetes cluster (needs kind + kubectl)
+	scripts/k8s_up.sh
+
+k8s-down: ## Remove that local cluster
+	kind delete cluster --name wikipulse
+
+e2e: ## End-to-end test: replay real incidents through the whole pipeline (needs make up)
+	scripts/e2e.sh
 
 bench: ## Pipeline load test: make bench FILE=data/recording.jsonl.gz COPIES=5 (needs make up)
 	scripts/bench_pipeline.sh $${FILE:-testdata/recentchange_sample.jsonl.gz} $${COPIES:-50}

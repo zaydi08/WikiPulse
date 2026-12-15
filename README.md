@@ -104,7 +104,7 @@ article in 30 minutes.
 
 Everything runs on event time, so replaying a recording 4,000× faster gives the same
 alerts as running live. State is in memory; on start or rebalance the processor
-re-reads the last 30 min of Kafka to rebuild its windows, and deterministic alert
+re-reads the last 24 h of Kafka (seconds of work) to rebuild its windows, and deterministic alert
 IDs make re-detected spikes harmless.
 
 ### Measured so far (Phase 2)
