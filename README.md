@@ -6,18 +6,20 @@ WikiPulse listens to every edit on every Wikimedia wiki as it happens and flags
 articles whose edit rate suddenly spikes (breaking events), edit wars, and
 vandalism bursts.
 
-> **Status: Phase 2 of 6.** Live ingestion into Kafka (Redpanda), a stream
-> processor with per-article spike detection, and a live trending list all run
-> with one command. Storage, API and the dashboard come next.
+> **Status: Phase 3 of 6.** Live ingestion into Kafka (Redpanda), a stream
+> processor that detects spikes, edit wars and vandalism bursts, PostgreSQL
+> (TimescaleDB) storage and a Redis trending list all run with one command.
+> The API and the dashboard come next.
 
 ## Quick start
 
 Needs Docker Desktop. For running pieces outside Docker, Go 1.26+ (`brew install go`).
 
 ```bash
-make up        # start Redpanda, its console, the ingester and the processor
-make logs      # watch edits flow in and SPIKE alerts appear
-make down      # stop everything
+make up        # start Redpanda, console, Postgres, Redis, ingester, processor, store
+make logs      # watch edits flow in and SPIKE / VANDALISM / EDIT_WAR alerts appear
+make psql      # SQL shell: try  SELECT kind, title, started_at FROM detections ORDER BY last_at DESC;
+make down      # stop everything (data volumes are kept)
 ```
 
 Then open the Redpanda console at http://localhost:8081 → Topics to browse
@@ -28,6 +30,8 @@ Other useful targets (`make help` lists all):
 
 ```bash
 make test                       # unit tests, offline, race detector on
+make test-integration           # + tests against the real Postgres and Redis (after make up)
+make explain                    # time the article-history query (EXPLAIN ANALYZE, median of 25)
 make run                        # print live English Wikipedia edits in your terminal
 make record N=5000              # save 5000 raw events to data/recording.jsonl.gz
 make process-file FILE=...      # run spike detection over a recording, as fast as possible
@@ -44,6 +48,11 @@ flowchart LR
   T1 --> PROC[Processor<br/>Go: windows + baseline + z-score]
   PROC --> T2[(wiki.detections)]
   PROC --> T3[(wiki.trending)]
+  T1 --> STORE[Store<br/>Go: commit offsets<br/>after DB commit]
+  T2 --> STORE
+  T3 --> STORE
+  STORE -->|"COPY + ON CONFLICT<br/>upserts"| PG[("PostgreSQL + TimescaleDB<br/>edits hypertable, detections")]
+  STORE -->|"sorted sets,<br/>atomic RENAME"| RD[("Redis<br/>live trending")]
   REC[(recordings<br/>.jsonl.gz)] -->|replay| T1
   REC -->|offline mode| PROC
 ```
@@ -72,6 +81,12 @@ Per article (`internal/detect`):
 5. **Dedup:** one alert per spike (stable `alert_id`); new peaks update it; a new
    alert needs 30 quiet minutes.
 
+**Edit wars and vandalism** (`internal/detect/conflict.go`) are built from reverts,
+which we recognise from edit summaries (Undo, Rollback, RedWarn, Interceptor,
+ClueBot NG…). *Edit war:* ≥ 3 reverts between two people within an hour, with both
+of them reverting the other. *Vandalism burst:* ≥ 3 vandalism-cleanup reverts on one
+article in 30 minutes.
+
 Everything runs on event time, so replaying a recording 4,000× faster gives the same
 alerts as running live. State is in memory; on start or rebalance the processor
 re-reads the last 30 min of Kafka to rebuild its windows, and deterministic alert
@@ -89,6 +104,15 @@ From `make process-file` over a 63-minute live recording (118,090 events, all wi
 
 Detection quality is not measured yet; Phase 6 does that properly with hand labels.
 
+### Storage (Phase 3)
+- `edits`: a TimescaleDB hypertable with one chunk per day; primary key
+  `(event_id, event_time)` makes re-delivered events no-ops.
+- `detections`: one row per incident, upserted by `alert_id`; it only moves forward in time.
+- The store service commits Kafka offsets only after Postgres commits. Measured bulk
+  insert: ~28k rows/s. Adding an index on `(wiki, title, event_time DESC)` cut the
+  article-history query from **3.07 ms to 0.17 ms** (median of 25 runs); see
+  [docs/performance.md](docs/performance.md).
+
 See [docs/decisions.md](docs/decisions.md) for verified facts about Wikimedia's
 stream and the reasoning behind each design choice.
 
@@ -98,10 +122,14 @@ stream and the reasoning behind each design choice.
 cmd/ingester/        SSE → Kafka (+ print / record)
 cmd/processor/       Kafka → spike detection → alerts + trending (or -file offline mode)
 cmd/replay/          recording → Kafka at any speed
+cmd/store/           Kafka → Postgres + Redis (or -load a recording)
+internal/store/      Postgres access + embedded SQL migrations
+internal/live/       Redis trending sorted sets
+scripts/             benchmarks (explain_bench.sh)
 internal/sse/        SSE parser + resilient client (reconnect, Last-Event-ID, backoff)
-internal/detect/     sliding windows, decayed baseline, z-score, dedup
+internal/detect/     spike detector + edit-war/vandalism detector
 internal/kafka/      topics, producer settings, ack tracker
-internal/wiki/       recentchange event model
+internal/wiki/       recentchange event model, revert-summary parser
 internal/recorder/   JSONL(.gz) record + read
 internal/checkpoint/ atomic save/load of the stream position
 testdata/            3,000-event live sample used by tests

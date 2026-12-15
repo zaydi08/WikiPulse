@@ -1,0 +1,14 @@
+-- 002: make "history of one article" fast.
+--
+-- Before: the API's article-history query (WHERE wiki=? AND title=? AND
+-- event_time > now()-24h) had no matching index, so Postgres read every row of
+-- the day's chunk and threw away all but a handful (Seq Scan, "Rows Removed by
+-- Filter: 58830" to return 18 rows). Its cost grows with total traffic, not with
+-- how busy the article is.
+--
+-- After: a B-tree on (wiki, title, event_time DESC). Postgres jumps straight to
+-- that article's entries, already in time order, and reads only those.
+-- Column order matters: equality columns first (wiki, title), then the range
+-- column (event_time), so one contiguous slice of the index answers the query.
+-- On a hypertable this index is created on every chunk automatically.
+CREATE INDEX IF NOT EXISTS edits_article_time_idx ON edits (wiki, title, event_time DESC);

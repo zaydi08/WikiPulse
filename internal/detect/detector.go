@@ -119,18 +119,22 @@ func (c Config) withDefaults() Config {
 // Alert is emitted when an article starts spiking, and again (same ID) on each
 // new peak while it keeps spiking.
 type Alert struct {
-	AlertID   string    `json:"alert_id"` // stable per spike: hash(article, start time)
-	Kind      string    `json:"kind"`     // "spike"
+	AlertID   string    `json:"alert_id"` // stable per incident: hash(kind, article, start time)
+	Kind      string    `json:"kind"`     // "spike" | "edit_war" | "vandalism"
 	Status    string    `json:"status"`   // "opened" | "updated"
 	Wiki      string    `json:"wiki"`
 	Title     string    `json:"title"`
 	StartedAt time.Time `json:"started_at"` // event time of the edit that triggered it
 	At        time.Time `json:"at"`         // event time of this update
-	Edits     int       `json:"edits"`      // human edits in the window
-	Editors   int       `json:"editors"`    // distinct humans in the window
-	Expected  float64   `json:"expected"`   // λ: edits the baseline predicted
-	Z         float64   `json:"z"`
-	PeakEdits int       `json:"peak_edits"`
+	// spike fields
+	Edits     int     `json:"edits,omitempty"`   // human edits in the window
+	Editors   int     `json:"editors,omitempty"` // distinct humans in the window
+	Expected  float64 `json:"expected,omitempty"`
+	Z         float64 `json:"z,omitempty"`
+	PeakEdits int     `json:"peak_edits,omitempty"`
+	// edit_war / vandalism fields
+	Reverts      int      `json:"reverts,omitempty"`
+	Participants []string `json:"participants,omitempty"` // the warring pair, or the vandals
 }
 
 // ArticleRate is one row of the live trending list.
@@ -244,7 +248,7 @@ func (d *Detector) Observe(e Edit) (Alert, bool) {
 	}
 
 	st.active, st.started, st.lastAbove, st.peak = true, e.Time, e.Time, k
-	st.alertID = alertID(st.wiki, st.title, e.Time)
+	st.alertID = alertID("spike", st.wiki, st.title, e.Time)
 	a.Status, a.AlertID, a.StartedAt, a.PeakEdits = "opened", st.alertID, e.Time, k
 	d.Stats.Alerts++
 	return a, true
@@ -335,8 +339,8 @@ func (d *Detector) Trending(n int) []ArticleRate {
 
 // alertID is deterministic, so a replayed spike produces the same ID and the
 // database write in Phase 3 becomes a harmless upsert instead of a duplicate row.
-func alertID(wiki, title string, start time.Time) string {
-	h := sha1.Sum([]byte(fmt.Sprintf("spike|%s|%s|%d", wiki, title, start.UnixMilli())))
+func alertID(kind, wiki, title string, start time.Time) string {
+	h := sha1.Sum([]byte(fmt.Sprintf("%s|%s|%s|%d", kind, wiki, title, start.UnixMilli())))
 	return hex.EncodeToString(h[:10])
 }
 

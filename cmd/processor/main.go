@@ -37,6 +37,7 @@ type config struct {
 	file          string
 	alertsOut     string
 	detect        detect.Config
+	conflict      detect.ConflictConfig
 }
 
 func main() {
@@ -78,6 +79,11 @@ func loadConfig() config {
 	flag.Float64Var(&cfg.detect.MaxTopShare, "max-top-share", d.MaxTopShare, "max share of window edits by one editor")
 	flag.Float64Var(&cfg.detect.ZThreshold, "z", d.ZThreshold, "z-score threshold")
 	flag.DurationVar(&cfg.detect.Cooldown, "cooldown", d.Cooldown, "quiet time before a new alert can open")
+	cd := detect.DefaultConflictConfig()
+	flag.IntVar(&cfg.conflict.EditWarMinReverts, "war-min-reverts", cd.EditWarMinReverts, "reverts between one pair (both directions) to call an edit war")
+	flag.DurationVar(&cfg.conflict.EditWarWindow, "war-window", cd.EditWarWindow, "edit-war window")
+	flag.IntVar(&cfg.conflict.VandalMinReverts, "vandal-min-reverts", cd.VandalMinReverts, "vandalism-cleanup reverts to call a vandalism burst")
+	flag.DurationVar(&cfg.conflict.VandalWindow, "vandal-window", cd.VandalWindow, "vandalism-burst window")
 	flag.Parse()
 	cfg.brokers = kafka.Brokers(brokers)
 	cfg.wikis = map[string]bool{}
@@ -93,26 +99,42 @@ func loadConfig() config {
 type pipeline struct {
 	cfg      config
 	det      *detect.Detector
+	conf     *detect.ConflictDetector
 	parsed   int64
 	filtered int64
 	bad      int64
 }
 
-func (p *pipeline) handle(data []byte) (detect.Alert, bool) {
+func newPipeline(cfg config) *pipeline {
+	return &pipeline{cfg: cfg, det: detect.New(cfg.detect), conf: detect.NewConflict(cfg.conflict)}
+}
+
+// handle runs one raw event through every detector and returns any alerts.
+func (p *pipeline) handle(data []byte) []detect.Alert {
 	rc, err := wiki.Parse(data)
 	if err != nil {
 		p.bad++
-		return detect.Alert{}, false
+		return nil
 	}
 	p.parsed++
 	if rc.IsCanary() || !rc.IsArticleEdit() || (len(p.cfg.wikis) > 0 && !p.cfg.wikis[rc.Wiki]) {
 		p.filtered++
-		return detect.Alert{}, false
+		return nil
 	}
-	return p.det.Observe(detect.Edit{
+	var out []detect.Alert
+	if a, ok := p.det.Observe(detect.Edit{
 		EventID: rc.Meta.ID, Wiki: rc.Wiki, Title: rc.Title,
 		User: rc.User, Bot: rc.Bot, Time: rc.Meta.DT,
-	})
+	}); ok {
+		out = append(out, a)
+	}
+	rv := rc.Revert()
+	out = append(out, p.conf.Observe(detect.ConflictEdit{
+		EventID: rc.Meta.ID, Wiki: rc.Wiki, Title: rc.Title, User: rc.User, Bot: rc.Bot,
+		Unregistered: wiki.IsUnregistered(rc.User), Time: rc.Meta.DT,
+		IsRevert: rv.IsRevert, RevertedUser: rv.RevertedUser, Vandalism: rv.Vandalism,
+	})...)
+	return out
 }
 
 // TrendingSnapshot is what the processor publishes every few seconds.
@@ -155,7 +177,7 @@ func runKafka(ctx context.Context, cfg config, logger *slog.Logger) error {
 	}
 	logger.Info("processor started", "brokers", cfg.brokers, "group", cfg.group, "wikis", keys(cfg.wikis), "warmup", cfg.warmup)
 
-	p := &pipeline{cfg: cfg, det: detect.New(cfg.detect)}
+	p := newPipeline(cfg)
 	publish := func(topic, key string, v any) {
 		b, _ := json.Marshal(v)
 		cl.Produce(ctx, &kgo.Record{Topic: topic, Key: []byte(key), Value: b}, func(_ *kgo.Record, err error) {
@@ -179,6 +201,7 @@ func runKafka(ctx context.Context, cfg config, logger *slog.Logger) error {
 			if p.det.Now().IsZero() {
 				continue
 			}
+			p.conf.Sweep(p.det.Now())
 			snap := TrendingSnapshot{AsOf: p.det.Now(), GeneratedAt: time.Now().UTC(), Window: cfg.detect.Window.String(), Articles: p.det.Trending(cfg.trendingTop)}
 			publish(kafka.TopicTrending, "trending", snap)
 			continue
@@ -186,7 +209,8 @@ func runKafka(ctx context.Context, cfg config, logger *slog.Logger) error {
 			lag := time.Since(p.det.Now()).Round(time.Second)
 			logger.Info("throughput",
 				"records_per_sec", fmt.Sprintf("%.1f", float64(records-lastRecords)/30),
-				"articles_tracked", p.det.Tracked(), "alerts_opened", p.det.Stats.Alerts,
+				"articles_tracked", p.det.Tracked(), "spikes_opened", p.det.Stats.Alerts,
+				"edit_wars", p.conf.Stats.EditWars, "vandal_bursts", p.conf.Stats.VandalBursts,
 				"duplicates_skipped", p.det.Stats.Duplicates, "event_time_lag", lag)
 			lastRecords = records
 			continue
@@ -206,9 +230,9 @@ func runKafka(ctx context.Context, cfg config, logger *slog.Logger) error {
 		})
 		fetches.EachRecord(func(r *kgo.Record) {
 			records++
-			if a, ok := p.handle(r.Value); ok {
+			for _, a := range p.handle(r.Value) {
 				publish(kafka.TopicDetections, a.AlertID, a)
-				// Only shout about spikes that happened since we started, not warmup replays.
+				// Only shout about incidents since we started, not warmup replays.
 				if a.Status == "opened" && a.At.After(start.Add(-cfg.detect.Window)) {
 					logAlert(logger, a)
 				}
@@ -233,7 +257,7 @@ func runFile(ctx context.Context, cfg config, logger *slog.Logger) error {
 		out = json.NewEncoder(f)
 	}
 
-	p := &pipeline{cfg: cfg, det: detect.New(cfg.detect)}
+	p := newPipeline(cfg)
 	var records int64
 	var first, last time.Time
 	start := time.Now()
@@ -246,23 +270,22 @@ func runFile(ctx context.Context, cfg config, logger *slog.Logger) error {
 			return err
 		}
 		records++
-		a, ok := p.handle(rec.Data)
+		alerts := p.handle(rec.Data)
 		if t := p.det.Now(); !t.IsZero() {
 			if first.IsZero() {
 				first = t
 			}
 			last = t
 		}
-		if !ok {
-			continue
-		}
-		if out != nil {
-			if err := out.Encode(a); err != nil {
-				return err
+		for _, a := range alerts {
+			if out != nil {
+				if err := out.Encode(a); err != nil {
+					return err
+				}
 			}
-		}
-		if a.Status == "opened" {
-			logAlert(logger, a)
+			if a.Status == "opened" {
+				logAlert(logger, a)
+			}
 		}
 	}
 	elapsed := time.Since(start)
@@ -271,8 +294,10 @@ func runFile(ctx context.Context, cfg config, logger *slog.Logger) error {
 		"records", records,
 		"human_article_edits", p.det.Stats.Edits,
 		"bot_edits_skipped", p.det.Stats.BotEdits,
-		"alerts_opened", p.det.Stats.Alerts,
-		"alert_updates", p.det.Stats.Updates,
+		"spikes_opened", p.det.Stats.Alerts,
+		"reverts_seen", p.conf.Stats.Reverts,
+		"edit_wars_opened", p.conf.Stats.EditWars,
+		"vandal_bursts_opened", p.conf.Stats.VandalBursts,
 		"stream_time_covered", span.Round(time.Second),
 		"wall_time", elapsed.Round(time.Millisecond),
 		"records_per_sec", fmt.Sprintf("%.0f", float64(records)/elapsed.Seconds()),
@@ -285,8 +310,13 @@ func runFile(ctx context.Context, cfg config, logger *slog.Logger) error {
 }
 
 func logAlert(logger *slog.Logger, a detect.Alert) {
-	logger.Info("SPIKE", "wiki", a.Wiki, "title", a.Title, "edits", a.Edits, "editors", a.Editors,
-		"expected", a.Expected, "z", a.Z, "at", a.At.Format(time.RFC3339))
+	if a.Kind == "spike" {
+		logger.Info("SPIKE", "wiki", a.Wiki, "title", a.Title, "edits", a.Edits, "editors", a.Editors,
+			"expected", a.Expected, "z", a.Z, "at", a.At.Format(time.RFC3339))
+		return
+	}
+	logger.Info(strings.ToUpper(a.Kind), "wiki", a.Wiki, "title", a.Title, "reverts", a.Reverts,
+		"participants", a.Participants, "at", a.At.Format(time.RFC3339))
 }
 
 func env(key, def string) string {

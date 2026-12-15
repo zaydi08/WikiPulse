@@ -36,6 +36,34 @@ services:
       redpanda:
         condition: service_healthy
 
+  postgres:
+    # PostgreSQL 17 + TimescaleDB (time-partitioned "hypertables").
+    image: timescale/timescaledb:2.26.1-pg17
+    environment:
+      POSTGRES_USER: wikipulse
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-wikipulse}   # local-only default; override in .env
+      POSTGRES_DB: wikipulse
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U wikipulse -d wikipulse"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    image: redis:8.2-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
   ingester:
     build: .
     entrypoint: ["/usr/local/bin/ingester"]
@@ -65,6 +93,23 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  store:
+    build: .
+    entrypoint: ["/usr/local/bin/store"]
+    environment:
+      WIKIPULSE_BROKERS: redpanda:9092
+      DATABASE_URL: postgres://wikipulse:${POSTGRES_PASSWORD:-wikipulse}@postgres:5432/wikipulse?sslmode=disable
+      REDIS_ADDR: redis:6379
+    depends_on:
+      redpanda:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
 volumes:
+  pg-data:
   redpanda-data:
   ingester-data:

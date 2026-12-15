@@ -3,23 +3,29 @@ SHELL := /bin/bash
 -include .env
 export
 
-.PHONY: help up down logs ps build run record replay process-file test cover lint fmt clean
+.PHONY: help up down logs ps psql test-integration explain build run record replay process-file test cover lint fmt clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*?## "}{printf "  \033[36m%-10s\033[0m %s\n",$$1,$$2}'
 
-up: ## Start the whole stack in Docker (Redpanda, console, ingester, processor)
+up: ## Start the whole stack in Docker
 	docker compose up -d --build
 	@echo "Redpanda console: http://localhost:8081   |   make logs to watch"
 
 down: ## Stop the stack (keeps data volumes)
 	docker compose down
 
-logs: ## Follow ingester + processor logs
-	docker compose logs -f --tail 20 ingester processor
+logs: ## Follow ingester, processor and store logs
+	docker compose logs -f --tail 20 ingester processor store
 
 ps: ## Show container status
 	docker compose ps
+
+psql: ## Open a SQL shell on the WikiPulse database
+	docker compose exec postgres psql -U wikipulse -d wikipulse
+
+explain: ## Time the article-history query (median of 25 EXPLAIN ANALYZE runs)
+	scripts/explain_bench.sh
 
 build: ## Compile all binaries into bin/
 	go build -o bin/ ./cmd/...
@@ -39,6 +45,10 @@ process-file: build ## Run spike detection offline over a recording: make proces
 
 test: ## Run unit tests with the race detector
 	go test -race -count=1 ./...
+
+test-integration: ## Tests incl. real Postgres + Redis (needs `make up`)
+	WIKIPULSE_TEST_PG='postgres://wikipulse:wikipulse@localhost:5432/postgres?sslmode=disable' \
+	WIKIPULSE_TEST_REDIS=localhost:6379 go test -race -count=1 ./...
 
 cover: ## Test coverage per package
 	go test -cover ./...

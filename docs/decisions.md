@@ -91,3 +91,44 @@ and on wake the TCP connection was dead, so the 30 s idle timeout fired and the 
 resumed with `Last-Event-ID`. The server replayed the missed edits (we logged a burst
 of ~190 events/s while catching up), and the recording ended up with no gap longer
 than 0.5 s.
+
+## Phase 3: storage, edit wars, vandalism
+
+- **Reverts come from edit summaries.** The stream has no "this is a revert" flag.
+  Every revert tool writes a recognisable summary that links the reverted editor's
+  contributions ("Undid revision … by [[Special:Contributions/X|X]]", "Rollback
+  edit(s) by …", RedWarn, Interceptor, ClueBot NG). The parser was written against
+  the real summaries in our recorded hour. "Restored revision N by X" names the author
+  being restored *to*, so for those we infer the reverted editor as whoever edited last.
+- **Edit war = two-way reverts.** At least 3 reverts between one pair of human editors
+  within an hour, with *both* of them reverting the other. One-sided reverting is
+  normal review. Reverts labelled as vandalism, made by bots, or of logged-out editors
+  don't count: fighting a vandal isn't a war.
+- **Vandalism burst** = at least 3 cleanup reverts on one article in 30 minutes. A
+  revert counts as cleanup if the reverter said so ("vandalism", "disruptive",
+  "non-constructive"…), the reverter is a bot, or the reverted editor was logged out.
+- **Honest base rate.** In the recorded hour there were 111 reverts on English
+  Wikipedia and *no* incident met these thresholds. Even at 2 reverts only two weak
+  candidates appeared. Shortly after going live, the stack caught a clear one: a
+  temporary account editing *Word (disambiguation)* again and again, reverted by three
+  different patrollers within 3 minutes.
+- **TimescaleDB hypertable for edits.** Time-ordered, append-only data, mostly queried
+  by recent time ranges. Daily chunks keep "last 24 h" queries on one chunk, and
+  retention becomes "drop old chunks", not a giant DELETE.
+- **Idempotent writes everywhere.** Edits use `ON CONFLICT DO NOTHING` on
+  `(event_id, event_time)`. Detections are upserts that only move forward
+  (`WHERE EXCLUDED.last_at > detections.last_at`), so a late or duplicate message can't
+  roll a row back or inflate its update count.
+- **Commit Kafka offsets after the DB commit.** Auto-commit is off and rebalances are
+  blocked while a batch is in flight. A crash between the two steps means Kafka
+  re-delivers, and the idempotent writes absorb it (tested: re-inserting a batch writes 0 rows).
+- **COPY into a temp table, then INSERT … SELECT … ON CONFLICT.** COPY is Postgres's
+  fastest bulk path but can't skip duplicates by itself; the two-step keeps both
+  benefits. Measured ~29k rows/s for the recorded hour, single connection.
+- **Redis for "right now".** The trending list is a sorted set per wiki (score = edits
+  in the window), rebuilt under a temp key and swapped in with `RENAME`, so readers
+  never see a half-written list and stale articles vanish. Keys expire after 10 minutes
+  if the pipeline stops.
+- **Index added from evidence, not guesswork.** See [performance.md](performance.md):
+  the article-history query went from a full chunk scan (3.07 ms median) to an index
+  scan (0.17 ms).
