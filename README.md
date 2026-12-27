@@ -31,7 +31,8 @@ build this, so treat it as a first estimate. How it was measured, and its limits
 
 ## Run it
 
-You need [Docker Desktop](https://www.docker.com/products/docker-desktop/).
+You need [Docker Desktop](https://www.docker.com/products/docker-desktop/), open and running, plus `git`
+and `make`. No account or API key is needed.
 
 ```bash
 git clone https://github.com/zaydi08/WikiPulse.git
@@ -39,10 +40,16 @@ cd WikiPulse
 make up
 ```
 
+The first start downloads and builds everything, so it takes a few minutes. Without `make`, run
+`docker compose up -d --build` instead.
+
 Then open **http://localhost:8080**. Edits appear right away; alerts take longer, because the
 detector first has to learn what normal looks like. `make down` stops everything and keeps the data.
-After a long break it replays the last 3 hours, then goes live; edits older than that are skipped
-(`WIKIPULSE_MAX_CATCHUP` in `.env` changes this).
+After a long break it replays the last 3 hours, which takes about 5 minutes, then goes live. Edits
+older than that are skipped (`WIKIPULSE_MAX_CATCHUP` in `.env` changes this).
+
+The setup is meant for your own computer: the database uses a default password, so don't expose these
+ports to the internet.
 
 | Address | What it is |
 |---|---|
