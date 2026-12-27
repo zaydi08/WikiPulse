@@ -41,6 +41,8 @@ make up
 
 Then open **http://localhost:8080**. Edits appear right away; alerts take longer, because the
 detector first has to learn what normal looks like. `make down` stops everything and keeps the data.
+After a long break it replays the last 3 hours, then goes live; edits older than that are skipped
+(`WIKIPULSE_MAX_CATCHUP` in `.env` changes this).
 
 | Address | What it is |
 |---|---|

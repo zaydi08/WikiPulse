@@ -24,6 +24,7 @@ services:
       interval: 5s
       timeout: 5s
       retries: 20
+    restart: unless-stopped
 
   console:
     # Web UI to browse topics and messages: http://localhost:8081
@@ -35,6 +36,7 @@ services:
     depends_on:
       redpanda:
         condition: service_healthy
+    restart: unless-stopped
 
   postgres:
     # PostgreSQL 17 + TimescaleDB (time-partitioned "hypertables").
@@ -52,6 +54,7 @@ services:
       interval: 3s
       timeout: 3s
       retries: 30
+    restart: unless-stopped
 
   redis:
     image: redis:8.2-alpine
@@ -63,6 +66,7 @@ services:
       interval: 3s
       timeout: 3s
       retries: 20
+    restart: unless-stopped
 
   ingester:
     build: .
@@ -73,6 +77,7 @@ services:
       WIKIPULSE_BROKERS: redpanda:9092
       WIKIPULSE_CONTACT: ${WIKIPULSE_CONTACT:-https://github.com/zaydi08/WikiPulse}
       WIKIPULSE_CHECKPOINT: /data/ingester.checkpoint
+      WIKIPULSE_MAX_CATCHUP: ${WIKIPULSE_MAX_CATCHUP:-3h}   # after days off, be live in minutes, not hours
       LOG_LEVEL: ${LOG_LEVEL:-info}
     volumes:
       - ingester-data:/data   # checkpoint survives restarts

@@ -38,6 +38,7 @@ type config struct {
 	contact        string
 	wikis          map[string]bool // which wikis to print; empty = all
 	checkpointPath string
+	maxCatchup     time.Duration
 	recordPath     string
 	recordMax      int
 	duration       time.Duration
@@ -69,6 +70,7 @@ func loadConfig() config {
 	flag.StringVar(&cfg.contact, "contact", env("WIKIPULSE_CONTACT", "https://github.com/zaydi08/WikiPulse"), "contact URL or email for the User-Agent (Wikimedia policy)")
 	flag.StringVar(&wikis, "wikis", env("WIKIPULSE_WIKIS", "enwiki"), "comma-separated wikis to print, e.g. enwiki,dewiki (empty = all)")
 	flag.StringVar(&cfg.checkpointPath, "checkpoint", env("WIKIPULSE_CHECKPOINT", "data/ingester.checkpoint"), "file storing the last event id (empty = don't resume)")
+	flag.DurationVar(&cfg.maxCatchup, "max-catchup", envDur("WIKIPULSE_MAX_CATCHUP", 0), "after a long time off, replay at most this much missed history, then go live (0 = replay everything)")
 	flag.StringVar(&cfg.recordPath, "record", "", "write every raw event to this JSONL file (.gz to compress)")
 	flag.IntVar(&cfg.recordMax, "max", 0, "stop after recording this many events (0 = no limit)")
 	flag.DurationVar(&cfg.duration, "duration", 0, "stop after this long, e.g. 5m (0 = run until Ctrl+C)")
@@ -129,6 +131,13 @@ func run(cfg config, logger *slog.Logger) error {
 			return fmt.Errorf("load checkpoint: %w", err)
 		}
 		if id != "" {
+			if cfg.maxCatchup > 0 {
+				oldest := time.Now().Add(-cfg.maxCatchup)
+				var moved bool
+				if id, moved = checkpoint.LimitAge(id, oldest); moved {
+					logger.Warn("saved position is old; skipping ahead to get back to live sooner", "not_replaying_before", oldest.UTC())
+				}
+			}
 			logger.Info("resuming from checkpoint", "last_event_id", id)
 			client.SetLastEventID(id)
 		}
@@ -381,4 +390,11 @@ func keys(m map[string]bool) []string {
 		out = append(out, k)
 	}
 	return out
+}
+
+func envDur(k string, def time.Duration) time.Duration {
+	if d, err := time.ParseDuration(os.Getenv(k)); err == nil {
+		return d
+	}
+	return def
 }
